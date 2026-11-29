@@ -92,6 +92,7 @@ typedef struct {
     int div_y, rule_y;
     int box_x0, box_y0, box_x1, box_y1;
     int weather_x, weather_y;
+    int weather_scale;   /* 48 px normally, 32/16 px for long Amap conditions */
     int detail_x, detail_y;
     int forecast_x, forecast_y;
     int updated_x, updated_y;
@@ -607,8 +608,18 @@ static void layout(const content_snapshot_t *snap, int ui_w, int ui_h)
 
     run_fit(&l->detail, inner);
     run_fit(&l->forecast, inner);
-    l->weather_x = center_x(&l->weather, SCALE_HERO, ui_w);
-    l->weather_y = l->box_y0 + (compact ? 6 : 24);
+    /* The hero line keeps the full 48 px size when it fits the card. Amap's
+     * longest conditions (7 Chinese characters, e.g. 大暴雨到特大暴雨) are
+     * 432 px wide and would cross the 416 px border, so step the line down a
+     * size instead of truncating the text. 16 px is the floor: the formatted
+     * line can never be wider than that inside the card. */
+    l->weather_scale = SCALE_HERO;
+    while (l->weather_scale > 1 && l->weather.width * l->weather_scale > inner) {
+        --l->weather_scale;
+    }
+    l->weather_x = center_x(&l->weather, l->weather_scale, ui_w);
+    l->weather_y = l->box_y0 + (compact ? 6 : 24) +
+                   (SCALE_HERO - l->weather_scale) * FONT_H / 2;
     l->detail_x = center_x(&l->detail, SCALE_BODY, ui_w);
     l->detail_y = l->box_y0 + (compact ? 62 : 94);
     l->forecast_x = center_x(&l->forecast, SCALE_BODY, ui_w);
@@ -704,7 +715,7 @@ static uint8_t page_pixel(int x, int y)
     if (glyph_at(&l->term, l->term_x, l->lunar_y, SCALE_LUNAR, x, y)) {
         return SCREEN_COLOR_RED;
     }
-    if (glyph_at(&l->weather, l->weather_x, l->weather_y, SCALE_HERO, x, y)) {
+    if (glyph_at(&l->weather, l->weather_x, l->weather_y, l->weather_scale, x, y)) {
         return SCREEN_COLOR_BLACK;
     }
     if (glyph_at(&l->detail, l->detail_x, l->detail_y, SCALE_BODY, x, y)) {

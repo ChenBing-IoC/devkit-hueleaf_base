@@ -23,13 +23,13 @@ static const char *TAG = "weather";
 
 #define WEATHER_NVS_NS      "weather"
 #define WEATHER_KEY_ENABLED "enabled"
-#define WEATHER_KEY_LAT     "lat"
-#define WEATHER_KEY_LON     "lon"
+#define WEATHER_KEY_ADCODE  "adcode"
 #define WEATHER_KEY_LABEL   "label"
+#define WEATHER_KEY_KEY     "key"
 #define WEATHER_KEY_C_OK    "c_ok"
 #define WEATHER_KEY_C_VER   "c_ver"
 #define WEATHER_KEY_C_TEMP  "c_t"
-#define WEATHER_KEY_C_CODE  "c_code"
+#define WEATHER_KEY_C_TEXT  "c_txt"
 #define WEATHER_KEY_C_TMAX  "c_max"
 #define WEATHER_KEY_C_MIN   "c_min"
 #define WEATHER_KEY_C_DAYS  "c_days"
@@ -38,24 +38,23 @@ static const char *TAG = "weather";
 #define WEATHER_KEY_ERR     "err"
 #define WEATHER_KEY_ERR_AT  "err_at"
 
-#define WEATHER_CACHE_VERSION 1
-#define WEATHER_BODY_BYTES    4096
+#define WEATHER_CACHE_VERSION 2
+#define WEATHER_BODY_BYTES    6144
 #define WEATHER_FETCH_ATTEMPTS 2
 #define WEATHER_TASK_STACK    8192
-#define WEATHER_URL_BYTES     384
-#define WEATHER_DEFAULT_LAT_E4 399042   /* 39.9042, Beijing */
-#define WEATHER_DEFAULT_LON_E4 1164074  /* 116.4074 */
+#define WEATHER_URL_BYTES     320
+#define WEATHER_DEFAULT_ADCODE "110000" /* 110000 = Beijing */
+#define WEATHER_HTTP_TIMEOUT_MIN_MS 2000
 /* A timestamp below this cannot come from the RTC or SNTP; it is recorded as
  * "unknown" (0) instead of a meaningless 1970 value. */
 #define WEATHER_TIME_VALID_MIN 1600000000U
 
-/* Fixed endpoint. The coordinates are the only device data in the request. */
+#define WEATHER_API_HOST "restapi.amap.com"
+/* The key and the adcode are validated ASCII digits/letters, so they need no
+ * URL escaping. Only the extension word ("base" / "all") varies. */
 #define WEATHER_URL_FMT \
-    "https://api.open-meteo.com/v1/forecast?" \
-    "latitude=%.23s&longitude=%.23s&current=temperature_2m,weather_code" \
-    "&daily=weather_code,temperature_2m_max,temperature_2m_min" \
-    "&forecast_days=4&timezone=Asia%%2FShanghai" \
-    "&temperature_unit=celsius&wind_speed_unit=ms"
+    "https://" WEATHER_API_HOST \
+    "/v3/weather/weatherInfo?key=%s&city=%s&extensions=%s"
 
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static weather_config_t s_cfg;
@@ -87,6 +86,32 @@ bool weather_label_ok(const char *text)
     return true;
 }
 
+bool weather_adcode_ok(const char *text)
+{
+    if (text == NULL || strlen(text) != WEATHER_ADCODE_LEN) return false;
+    if (text[0] == '0') return false;
+    for (size_t i = 0; i < WEATHER_ADCODE_LEN; ++i) {
+        if (text[i] < '0' || text[i] > '9') return false;
+    }
+    return true;
+}
+
+bool weather_key_ok(const char *text)
+{
+    if (text == NULL) return false;
+    const size_t length = strlen(text);
+    if (length < 8 || length > WEATHER_KEY_MAX) return false;
+    for (size_t i = 0; i < length; ++i) {
+        const char c = text[i];
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') || c == '-' || c == '_') {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 static esp_err_t cache_load(weather_cache_t *cache)
 {
     memset(cache, 0, sizeof(*cache));
@@ -100,7 +125,10 @@ static esp_err_t cache_load(weather_cache_t *cache)
         int16_t i16 = 0;
         int8_t i8 = 0;
         if (nvs_get_i16(nvs, WEATHER_KEY_C_TEMP, &i16) == ESP_OK) cache->temp_x10 = i16;
-        if (nvs_get_i16(nvs, WEATHER_KEY_C_CODE, &i16) == ESP_OK) cache->code = i16;
+        size_t text_size = sizeof(cache->text);
+        if (nvs_get_str(nvs, WEATHER_KEY_C_TEXT, cache->text, &text_size) != ESP_OK) {
+            cache->text[0] = '\0';
+        }
         if (nvs_get_i8(nvs, WEATHER_KEY_C_TMAX, &i8) == ESP_OK) cache->today_max = i8;
         if (nvs_get_i8(nvs, WEATHER_KEY_C_MIN, &i8) == ESP_OK) cache->today_min = i8;
         size_t days = sizeof(cache->days);
@@ -138,8 +166,7 @@ esp_err_t weather_init(void)
     weather_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.enabled = true;
-    cfg.lat_e4 = WEATHER_DEFAULT_LAT_E4;
-    cfg.lon_e4 = WEATHER_DEFAULT_LON_E4;
+    strlcpy(cfg.adcode, WEATHER_DEFAULT_ADCODE, sizeof(cfg.adcode));
 
     nvs_handle_t nvs;
     if (nvs_open(WEATHER_NVS_NS, NVS_READONLY, &nvs) == ESP_OK) {
@@ -147,21 +174,22 @@ esp_err_t weather_init(void)
         if (nvs_get_u8(nvs, WEATHER_KEY_ENABLED, &enabled) == ESP_OK) {
             cfg.enabled = enabled != 0;
         }
-        int32_t value = 0;
-        if (nvs_get_i32(nvs, WEATHER_KEY_LAT, &value) == ESP_OK &&
-            value >= -900000 && value <= 900000) {
-            cfg.lat_e4 = value;
+        size_t length = sizeof(cfg.adcode);
+        if (nvs_get_str(nvs, WEATHER_KEY_ADCODE, cfg.adcode, &length) != ESP_OK ||
+            !weather_adcode_ok(cfg.adcode)) {
+            strlcpy(cfg.adcode, WEATHER_DEFAULT_ADCODE, sizeof(cfg.adcode));
         }
-        if (nvs_get_i32(nvs, WEATHER_KEY_LON, &value) == ESP_OK &&
-            value >= -1800000 && value <= 1800000) {
-            cfg.lon_e4 = value;
-        }
-        size_t length = sizeof(cfg.label);
+        length = sizeof(cfg.label);
         if (nvs_get_str(nvs, WEATHER_KEY_LABEL, cfg.label, &length) != ESP_OK) {
             cfg.label[0] = '\0';
         } else {
             cfg.label[WEATHER_LABEL_MAX] = '\0';
             if (!weather_label_ok(cfg.label)) cfg.label[0] = '\0';
+        }
+        length = sizeof(cfg.key);
+        if (nvs_get_str(nvs, WEATHER_KEY_KEY, cfg.key, &length) != ESP_OK ||
+            !weather_key_ok(cfg.key)) {
+            cfg.key[0] = '\0';
         }
         nvs_close(nvs);
     }
@@ -192,8 +220,8 @@ esp_err_t weather_config_get(weather_config_t *out)
 esp_err_t weather_config_set(const weather_config_t *cfg)
 {
     if (cfg == NULL) return ESP_ERR_INVALID_ARG;
-    if (cfg->lat_e4 < -900000 || cfg->lat_e4 > 900000) return ESP_ERR_INVALID_ARG;
-    if (cfg->lon_e4 < -1800000 || cfg->lon_e4 > 1800000) return ESP_ERR_INVALID_ARG;
+    if (!weather_adcode_ok(cfg->adcode)) return ESP_ERR_INVALID_ARG;
+    if (cfg->key[0] != '\0' && !weather_key_ok(cfg->key)) return ESP_ERR_INVALID_ARG;
     if (!weather_label_ok(cfg->label)) return ESP_ERR_INVALID_ARG;
     (void)weather_init();
 
@@ -201,9 +229,9 @@ esp_err_t weather_config_set(const weather_config_t *cfg)
     esp_err_t err = nvs_open(WEATHER_NVS_NS, NVS_READWRITE, &nvs);
     if (err != ESP_OK) return err;
     err = nvs_set_u8(nvs, WEATHER_KEY_ENABLED, cfg->enabled ? 1 : 0);
-    if (err == ESP_OK) err = nvs_set_i32(nvs, WEATHER_KEY_LAT, cfg->lat_e4);
-    if (err == ESP_OK) err = nvs_set_i32(nvs, WEATHER_KEY_LON, cfg->lon_e4);
+    if (err == ESP_OK) err = nvs_set_str(nvs, WEATHER_KEY_ADCODE, cfg->adcode);
     if (err == ESP_OK) err = nvs_set_str(nvs, WEATHER_KEY_LABEL, cfg->label);
+    if (err == ESP_OK) err = nvs_set_str(nvs, WEATHER_KEY_KEY, cfg->key);
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
     if (err != ESP_OK) {
@@ -214,8 +242,9 @@ esp_err_t weather_config_set(const weather_config_t *cfg)
     portENTER_CRITICAL(&s_lock);
     s_cfg = *cfg;
     portEXIT_CRITICAL(&s_lock);
-    ESP_LOGI(TAG, "config lat=%d lon=%d label=%s enabled=%d",
-             (int)cfg->lat_e4, (int)cfg->lon_e4, cfg->label, (int)cfg->enabled);
+    ESP_LOGI(TAG, "config adcode=%s label=%s enabled=%d key=%s",
+             cfg->adcode, cfg->label, (int)cfg->enabled,
+             cfg->key[0] != '\0' ? "***" : "(none)");
     return ESP_OK;
 }
 
@@ -265,17 +294,6 @@ static esp_err_t set_error(const char *text)
     return ESP_FAIL;
 }
 
-static esp_err_t set_error_code(const char *text, int code)
-{
-    char label[WEATHER_ERROR_MAX + 1];
-    char number[16];
-    snprintf(number, sizeof(number), "%d", code);
-    strlcpy(label, text, sizeof(label));
-    strlcat(label, " ", sizeof(label));
-    strlcat(label, number, sizeof(label));
-    return set_error(label);
-}
-
 static void persist_cache(const weather_cache_t *cache)
 {
     nvs_handle_t nvs;
@@ -284,7 +302,7 @@ static void persist_cache(const weather_cache_t *cache)
         err = nvs_set_u8(nvs, WEATHER_KEY_C_VER, WEATHER_CACHE_VERSION);
         if (err == ESP_OK) err = nvs_set_u8(nvs, WEATHER_KEY_C_OK, 1);
         if (err == ESP_OK) err = nvs_set_i16(nvs, WEATHER_KEY_C_TEMP, cache->temp_x10);
-        if (err == ESP_OK) err = nvs_set_i16(nvs, WEATHER_KEY_C_CODE, cache->code);
+        if (err == ESP_OK) err = nvs_set_str(nvs, WEATHER_KEY_C_TEXT, cache->text);
         if (err == ESP_OK) err = nvs_set_i8(nvs, WEATHER_KEY_C_TMAX, cache->today_max);
         if (err == ESP_OK) err = nvs_set_i8(nvs, WEATHER_KEY_C_MIN, cache->today_min);
         if (err == ESP_OK) err = nvs_set_blob(nvs, WEATHER_KEY_C_DAYS, cache->days,
@@ -309,20 +327,21 @@ static void persist_cache(const weather_cache_t *cache)
 
 /* ---- Parsing ------------------------------------------------------------- */
 
-static bool json_number(const cJSON *object, const char *key, double *out)
+/* Copies a short UTF-8 string without splitting a multi-byte character. */
+static void copy_text(char *dst, size_t size, const char *src)
 {
-    const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, key);
-    if (!cJSON_IsNumber(item)) return false;
-    *out = item->valuedouble;
-    return true;
+    size_t length = strlen(src);
+    if (length >= size) length = size - 1;
+    while (length > 0 && ((unsigned char)src[length] & 0xC0) == 0x80) --length;
+    memcpy(dst, src, length);
+    dst[length] = '\0';
 }
 
-static int8_t round_temp(double value)
+static int8_t clamp_temp(long value)
 {
-    int rounded = (int)(value >= 0 ? value + 0.5 : value - 0.5);
-    if (rounded < -60) rounded = -60;
-    if (rounded > 60) rounded = 60;
-    return (int8_t)rounded;
+    if (value < -60) value = -60;
+    if (value > 60) value = 60;
+    return (int8_t)value;
 }
 
 static void weekday_from_date(const char *date, char *dst, size_t size)
@@ -345,67 +364,136 @@ static void weekday_from_date(const char *date, char *dst, size_t size)
     strlcpy(dst, k_weekday[((value.tm_wday % 7) + 7) % 7], size);
 }
 
-static esp_err_t parse_body(const char *body, size_t length, weather_cache_t *out)
+/* Amap answers HTTP 200 with status "0" for key/quota/adcode errors. Turn the
+ * infocode into a short label that fits WEATHER_ERROR_MAX. */
+static bool amap_ok(const cJSON *root, char *error, size_t error_size)
+{
+    const cJSON *status = cJSON_GetObjectItemCaseSensitive(root, "status");
+    if ((cJSON_IsString(status) && strcmp(status->valuestring, "1") == 0) ||
+        (cJSON_IsNumber(status) && status->valueint == 1)) {
+        return true;
+    }
+
+    const cJSON *infocode = cJSON_GetObjectItemCaseSensitive(root, "infocode");
+    const long code = cJSON_IsString(infocode)
+                          ? strtol(infocode->valuestring, NULL, 10)
+                          : (cJSON_IsNumber(infocode) ? (long)infocode->valuedouble : 0);
+    const char *label = NULL;
+    switch (code) {
+    case 10001: label = "key invalid"; break;
+    case 10002: label = "service off"; break;
+    case 10003: label = "quota"; break;
+    case 10004: label = "too frequent"; break;
+    case 10005: label = "ip blocked"; break;
+    case 10006: label = "domain"; break;
+    case 10007: label = "signature"; break;
+    case 10009: label = "key type"; break;
+    case 10010: label = "ip limited"; break;
+    case 10011: label = "no permission"; break;
+    case 10012: label = "key revoked"; break;
+    case 20000: label = "bad params"; break;
+    default: break;
+    }
+    if (label != NULL) {
+        strlcpy(error, label, error_size);
+    } else if (code > 0) {
+        snprintf(error, error_size, "amap %ld", code);
+    } else {
+        strlcpy(error, "amap error", error_size);
+    }
+    return false;
+}
+
+/* Current conditions: lives[0].weather / .temperature. */
+static bool parse_lives(const char *body, size_t length, weather_cache_t *out,
+                        char *error, size_t error_size)
 {
     cJSON *root = cJSON_ParseWithLength(body, length);
-    if (root == NULL) return ESP_ERR_INVALID_ARG;
+    if (root == NULL) {
+        strlcpy(error, "parse", error_size);
+        return false;
+    }
 
-    esp_err_t err = ESP_ERR_INVALID_ARG;
-    const cJSON *current = cJSON_GetObjectItemCaseSensitive(root, "current");
-    const cJSON *daily = cJSON_GetObjectItemCaseSensitive(root, "daily");
-    double temperature = 0, code = 0;
-    if (cJSON_IsObject(current) &&
-        json_number(current, "temperature_2m", &temperature) &&
-        json_number(current, "weather_code", &code)) {
-        const cJSON *times = cJSON_GetObjectItemCaseSensitive(daily, "time");
-        const cJSON *codes = cJSON_GetObjectItemCaseSensitive(daily, "weather_code");
-        const cJSON *maxs = cJSON_GetObjectItemCaseSensitive(daily, "temperature_2m_max");
-        const cJSON *mins = cJSON_GetObjectItemCaseSensitive(daily, "temperature_2m_min");
-        if (cJSON_IsArray(times) && cJSON_IsArray(codes) &&
-            cJSON_IsArray(maxs) && cJSON_IsArray(mins)) {
-            const int count = cJSON_GetArraySize(times);
-            int day = 0;
-            for (int i = 0; i < count && day < WEATHER_DAY_COUNT; ++i) {
-                const cJSON *t = cJSON_GetArrayItem(times, i);
-                const cJSON *wc = cJSON_GetArrayItem(codes, i);
-                const cJSON *mx = cJSON_GetArrayItem(maxs, i);
-                const cJSON *mn = cJSON_GetArrayItem(mins, i);
-                if (!cJSON_IsString(t) || !cJSON_IsNumber(wc) ||
-                    !cJSON_IsNumber(mx) || !cJSON_IsNumber(mn)) {
-                    continue;
-                }
-                weather_day_t *entry = &out->days[day];
-                weekday_from_date(t->valuestring, entry->weekday, sizeof(entry->weekday));
-                entry->code = (int16_t)wc->valueint;
-                entry->max_c = round_temp(mx->valuedouble);
-                entry->min_c = round_temp(mn->valuedouble);
-                entry->valid = 1;
-                ++day;
+    bool ok = false;
+    if (amap_ok(root, error, error_size)) {
+        const cJSON *lives = cJSON_GetObjectItemCaseSensitive(root, "lives");
+        if (cJSON_IsArray(lives) && cJSON_GetArraySize(lives) > 0) {
+            const cJSON *item = cJSON_GetArrayItem(lives, 0);
+            const cJSON *weather = cJSON_GetObjectItemCaseSensitive(item, "weather");
+            const cJSON *temperature = cJSON_GetObjectItemCaseSensitive(item, "temperature");
+            if (cJSON_IsString(weather) &&
+                (cJSON_IsString(temperature) || cJSON_IsNumber(temperature))) {
+                copy_text(out->text, sizeof(out->text), weather->valuestring);
+                const long value = cJSON_IsString(temperature)
+                                       ? strtol(temperature->valuestring, NULL, 10)
+                                       : (long)temperature->valuedouble;
+                out->temp_x10 = (int16_t)(clamp_temp(value) * 10);
+                ok = true;
             }
-            out->day_count = (uint8_t)day;
-            int temp_x10 = (int)(temperature * 10 +
-                                 (temperature >= 0 ? 0.5 : -0.5));
-            if (temp_x10 < -600) temp_x10 = -600;
-            if (temp_x10 > 600) temp_x10 = 600;
-            const int current_rounded = (temp_x10 >= 0)
-                                            ? (temp_x10 + 5) / 10
-                                            : (temp_x10 - 5) / 10;
-            out->temp_x10 = (int16_t)temp_x10;
-            out->code = (int16_t)code;
-            if (day > 0) {
-                out->today_max = out->days[0].max_c;
-                out->today_min = out->days[0].min_c;
-            } else {
-                out->today_max = (int8_t)current_rounded;
-                out->today_min = (int8_t)current_rounded;
-            }
-            out->observed_at = clock_now();
-            out->has_data = true;
-            err = ESP_OK;
         }
+        if (!ok) strlcpy(error, "parse", error_size);
     }
     cJSON_Delete(root);
-    return err;
+    return ok;
+}
+
+/* 4-day forecast: forecasts[0].casts[]. daytemp is the daily high and
+ * nighttemp the low; dayweather is the condition shown for that day. */
+static bool parse_forecast(const char *body, size_t length, weather_cache_t *out,
+                           char *error, size_t error_size)
+{
+    cJSON *root = cJSON_ParseWithLength(body, length);
+    if (root == NULL) {
+        strlcpy(error, "parse", error_size);
+        return false;
+    }
+
+    bool ok = false;
+    if (amap_ok(root, error, error_size)) {
+        const cJSON *forecasts = cJSON_GetObjectItemCaseSensitive(root, "forecasts");
+        if (cJSON_IsArray(forecasts) && cJSON_GetArraySize(forecasts) > 0) {
+            const cJSON *casts = cJSON_GetObjectItemCaseSensitive(
+                cJSON_GetArrayItem(forecasts, 0), "casts");
+            if (cJSON_IsArray(casts)) {
+                const int count = cJSON_GetArraySize(casts);
+                int day = 0;
+                for (int i = 0; i < count && day < WEATHER_DAY_COUNT; ++i) {
+                    const cJSON *cast = cJSON_GetArrayItem(casts, i);
+                    const cJSON *date = cJSON_GetObjectItemCaseSensitive(cast, "date");
+                    const cJSON *weather = cJSON_GetObjectItemCaseSensitive(cast, "dayweather");
+                    const cJSON *max = cJSON_GetObjectItemCaseSensitive(cast, "daytemp");
+                    const cJSON *min = cJSON_GetObjectItemCaseSensitive(cast, "nighttemp");
+                    const bool max_ok = cJSON_IsString(max) || cJSON_IsNumber(max);
+                    const bool min_ok = cJSON_IsString(min) || cJSON_IsNumber(min);
+                    if (!cJSON_IsString(date) || !cJSON_IsString(weather) ||
+                        !max_ok || !min_ok) {
+                        continue;
+                    }
+                    weather_day_t *entry = &out->days[day];
+                    weekday_from_date(date->valuestring, entry->weekday,
+                                      sizeof(entry->weekday));
+                    copy_text(entry->text, sizeof(entry->text), weather->valuestring);
+                    entry->max_c = clamp_temp(cJSON_IsString(max)
+                                                  ? strtol(max->valuestring, NULL, 10)
+                                                  : (long)max->valuedouble);
+                    entry->min_c = clamp_temp(cJSON_IsString(min)
+                                                  ? strtol(min->valuestring, NULL, 10)
+                                                  : (long)min->valuedouble);
+                    entry->valid = 1;
+                    ++day;
+                }
+                out->day_count = (uint8_t)day;
+                if (day > 0) {
+                    out->today_max = out->days[0].max_c;
+                    out->today_min = out->days[0].min_c;
+                    ok = true;
+                }
+            }
+        }
+        if (!ok) strlcpy(error, "parse", error_size);
+    }
+    cJSON_Delete(root);
+    return ok;
 }
 
 /* ---- HTTPS fetch --------------------------------------------------------- */
@@ -500,47 +588,19 @@ static esp_err_t http_sink_event(esp_http_client_event_t *event)
     return ESP_OK;
 }
 
-void weather_coord_text(int32_t e4, char *dst, size_t size)
+static void build_url(const weather_config_t *cfg, const char *extensions,
+                      char *dst, size_t size)
 {
-    if (dst == NULL || size == 0) return;
-    const int32_t magnitude = e4 < 0 ? -e4 : e4;
-    char whole[16];
-    char fraction[16];
-    snprintf(whole, sizeof(whole), "%d", (int)(magnitude / 10000));
-    snprintf(fraction, sizeof(fraction), "%04d", (int)(magnitude % 10000));
-    dst[0] = '\0';
-    if (e4 < 0) strlcat(dst, "-", size);
-    strlcat(dst, whole, size);
-    strlcat(dst, ".", size);
-    strlcat(dst, fraction, size);
-}
-
-static void build_url(const weather_config_t *cfg, char *dst, size_t size)
-{
-    char lat[24];
-    char lon[24];
-    weather_coord_text(cfg->lat_e4, lat, sizeof(lat));
-    weather_coord_text(cfg->lon_e4, lon, sizeof(lon));
-    snprintf(dst, size, WEATHER_URL_FMT, lat, lon);
+    snprintf(dst, size, WEATHER_URL_FMT, cfg->key, cfg->adcode, extensions);
 }
 
 typedef struct {
     weather_config_t cfg;
-    uint32_t timeout_ms;
+    uint32_t timeout_ms;   /* per request (half of the caller's budget) */
     uint8_t attempts;
     SemaphoreHandle_t done;
     esp_err_t result;
 } fetch_job_t;
-
-static void url_host(const char *url, char *dst, size_t size)
-{
-    const char *p = strstr(url, "://");
-    p = p ? p + 3 : url;
-    size_t length = strcspn(p, "/:");
-    if (length >= size) length = size - 1;
-    memcpy(dst, p, length);
-    dst[length] = '\0';
-}
 
 /* One line per address: when the request times out this tells whether the
  * device resolved the same host as the phone (DNS) or got an unreachable
@@ -571,23 +631,17 @@ static void log_resolution(const char *host)
     freeaddrinfo(res);
 }
 
-static esp_err_t fetch_once(const fetch_job_t *job)
+/* One esp_http_client request into `body`. On failure `error` carries the
+ * short label stored in the cache. HTTP errors and an over-long body are not
+ * retried; transport failures get a second chance when attempts > 1. */
+static esp_err_t http_get(const char *url, uint32_t timeout_ms, uint8_t attempts,
+                          char *body, size_t capacity, size_t *out_length,
+                          char *error, size_t error_size)
 {
-    char url[WEATHER_URL_BYTES];
-    build_url(&job->cfg, url, sizeof(url));
-    char host[64];
-    url_host(url, host, sizeof(host));
-    ESP_LOGI(TAG, "fetch lat=%d lon=%d timeout=%u clock=%lld",
-             (int)job->cfg.lat_e4, (int)job->cfg.lon_e4, (unsigned)job->timeout_ms,
-             (long long)time(NULL));
-    log_resolution(host);
-
-    char *body = malloc(WEATHER_BODY_BYTES);
-    if (body == NULL) return set_error("no memory");
     const http_sink_t blank_sink = {
         .body = body,
         .used = 0,
-        .capacity = WEATHER_BODY_BYTES,
+        .capacity = capacity,
         .overflow = false,
         .tcp_connected = false,
     };
@@ -595,11 +649,8 @@ static esp_err_t fetch_once(const fetch_job_t *job)
     esp_err_t perform_err = ESP_FAIL;
     int status = 0;
 
-    /* One retry on transport failures doubles the chance on a flaky route;
-     * HTTP errors and an over-long body are not retried. Callers that must
-     * return quickly (button-triggered page switch) pass attempts = 1. */
-    const int attempts = job->attempts > 0 ? job->attempts : 1;
-    for (int attempt = 0; attempt < attempts; ++attempt) {
+    const int tries = attempts > 0 ? attempts : 1;
+    for (int attempt = 0; attempt < tries; ++attempt) {
         sink = blank_sink;
         body[0] = '\0';
         const esp_http_client_config_t config = {
@@ -607,15 +658,15 @@ static esp_err_t fetch_once(const fetch_job_t *job)
             .crt_bundle_attach = esp_crt_bundle_attach,
             .event_handler = http_sink_event,
             .user_data = &sink,
-            .timeout_ms = (int)job->timeout_ms,
+            .timeout_ms = (int)timeout_ms,
             .disable_auto_redirect = false,
             .max_redirection_count = 3,
             .keep_alive_enable = false,
         };
         esp_http_client_handle_t client = esp_http_client_init(&config);
         if (client == NULL) {
-            free(body);
-            return set_error("no memory");
+            strlcpy(error, "no memory", error_size);
+            return ESP_ERR_NO_MEM;
         }
         perform_err = esp_http_client_perform(client);
         status = esp_http_client_get_status_code(client);
@@ -623,42 +674,91 @@ static esp_err_t fetch_once(const fetch_job_t *job)
         if (perform_err == ESP_OK) break;
         ESP_LOGW(TAG, "perform %s status=%d tcp=%d attempt=%d/%d",
                  esp_err_to_name(perform_err), status, (int)sink.tcp_connected,
-                 attempt + 1, attempts);
+                 attempt + 1, tries);
         if (sink.overflow) break;
-        if (attempt + 1 < attempts) vTaskDelay(pdMS_TO_TICKS(800));
+        if (attempt + 1 < tries) vTaskDelay(pdMS_TO_TICKS(800));
     }
 
     if (perform_err != ESP_OK) {
-        free(body);
-        return set_error(sink.overflow ? "body too big" : "net error");
+        strlcpy(error, sink.overflow ? "body too big" : "net error", error_size);
+        return ESP_FAIL;
     }
     if (status != 200) {
-        free(body);
-        return set_error_code("http", status);
+        snprintf(error, error_size, "http %d", status);
+        return ESP_FAIL;
     }
     if (sink.overflow) {
-        free(body);
-        return set_error("body too big");
+        strlcpy(error, "body too big", error_size);
+        return ESP_FAIL;
     }
-    /* Length only: the raw JSON is never printed. */
-    ESP_LOGI(TAG, "response %u bytes", (unsigned)sink.used);
-
-    weather_cache_t parsed;
-    memset(&parsed, 0, sizeof(parsed));
-    const esp_err_t parse_err = parse_body(sink.body, sink.used, &parsed);
-    free(body);
-    if (parse_err != ESP_OK) return set_error("parse");
-    persist_cache(&parsed);
-    ESP_LOGI(TAG, "cached temp=%d code=%d days=%u obs=%u",
-             (int)parsed.temp_x10 / 10, (int)parsed.code,
-             (unsigned)parsed.day_count, (unsigned)parsed.observed_at);
+    *out_length = sink.used;
     return ESP_OK;
+}
+
+static esp_err_t fetch_lives(const fetch_job_t *job, char *body,
+                             weather_cache_t *out, char *error, size_t error_size)
+{
+    char url[WEATHER_URL_BYTES];
+    build_url(&job->cfg, "base", url, sizeof(url));
+    size_t length = 0;
+    const esp_err_t err = http_get(url, job->timeout_ms, job->attempts, body,
+                                   WEATHER_BODY_BYTES, &length, error, error_size);
+    if (err != ESP_OK) return err;
+    /* Length only: the raw JSON (which never contains the key) is not printed. */
+    ESP_LOGI(TAG, "lives response %u bytes", (unsigned)length);
+    return parse_lives(body, length, out, error, error_size) ? ESP_OK : ESP_FAIL;
+}
+
+static esp_err_t fetch_forecast(const fetch_job_t *job, char *body,
+                                weather_cache_t *out, char *error, size_t error_size)
+{
+    char url[WEATHER_URL_BYTES];
+    build_url(&job->cfg, "all", url, sizeof(url));
+    size_t length = 0;
+    const esp_err_t err = http_get(url, job->timeout_ms, job->attempts, body,
+                                   WEATHER_BODY_BYTES, &length, error, error_size);
+    if (err != ESP_OK) return err;
+    ESP_LOGI(TAG, "forecast response %u bytes", (unsigned)length);
+    return parse_forecast(body, length, out, error, error_size) ? ESP_OK : ESP_FAIL;
 }
 
 static void fetch_task(void *argument)
 {
     fetch_job_t *job = argument;
-    job->result = fetch_once(job);
+    weather_cache_t parsed;
+    memset(&parsed, 0, sizeof(parsed));
+    char error[WEATHER_ERROR_MAX + 1];
+    error[0] = '\0';
+
+    ESP_LOGI(TAG, "fetch adcode=%s timeout=%u attempts=%u clock=%lld",
+             job->cfg.adcode, (unsigned)job->timeout_ms, (unsigned)job->attempts,
+             (long long)time(NULL));
+    log_resolution(WEATHER_API_HOST);
+
+    char *body = malloc(WEATHER_BODY_BYTES);
+    esp_err_t err = ESP_ERR_NO_MEM;
+    if (body == NULL) {
+        strlcpy(error, "no memory", sizeof(error));
+    } else {
+        err = fetch_lives(job, body, &parsed, error, sizeof(error));
+        if (err == ESP_OK) {
+            err = fetch_forecast(job, body, &parsed, error, sizeof(error));
+        }
+        free(body);
+    }
+
+    if (err == ESP_OK) {
+        parsed.observed_at = clock_now();
+        persist_cache(&parsed);
+        ESP_LOGI(TAG, "cached temp=%d text=%s days=%u obs=%u",
+                 (int)parsed.temp_x10 / 10, parsed.text,
+                 (unsigned)parsed.day_count, (unsigned)parsed.observed_at);
+        job->result = ESP_OK;
+    } else {
+        if (error[0] == '\0') strlcpy(error, "net error", sizeof(error));
+        job->result = set_error(error);
+    }
+
     xSemaphoreGive(job->done);
     vTaskDelete(NULL);
 }
@@ -669,13 +769,21 @@ static esp_err_t weather_fetch_impl(uint32_t timeout_ms, uint8_t attempts)
     weather_config_t cfg;
     weather_config_get(&cfg);
     if (!cfg.enabled) return ESP_ERR_INVALID_STATE;
+    if (!weather_adcode_ok(cfg.adcode)) return set_error("adcode");
+    if (!weather_key_ok(cfg.key)) return set_error("no key");
     if (timeout_ms == 0) timeout_ms = WEATHER_FETCH_TIMEOUT_MS;
     if (attempts == 0) attempts = 1;
 
     fetch_job_t *job = calloc(1, sizeof(*job));
     if (job == NULL) return ESP_ERR_NO_MEM;
     job->cfg = cfg;
-    job->timeout_ms = timeout_ms;
+    /* The caller's timeout is one round for both endpoints: each request gets
+     * half of it, floored so a short budget still allows a TLS handshake. */
+    uint32_t per_request_ms = timeout_ms / 2;
+    if (per_request_ms < WEATHER_HTTP_TIMEOUT_MIN_MS) {
+        per_request_ms = WEATHER_HTTP_TIMEOUT_MIN_MS;
+    }
+    job->timeout_ms = per_request_ms;
     job->attempts = attempts;
     job->done = xSemaphoreCreateBinary();
     if (job->done == NULL) {
@@ -690,8 +798,13 @@ static esp_err_t weather_fetch_impl(uint32_t timeout_ms, uint8_t attempts)
         return set_error("no memory");
     }
 
-    /* Leave room for the per-attempt connect overhead and the retry delay. */
-    const uint32_t budget_ms = timeout_ms * attempts + 3000;
+    /* Both endpoints, each with `attempts` tries, plus the 800 ms retry delay
+     * between attempts; 3 s of margin covers DNS, the TLS handshakes and the
+     * task start. Derived from the effective per-request timeout so a floored
+     * budget cannot time out before the worker does. */
+    const uint32_t budget_ms = 2u * (uint32_t)attempts * per_request_ms +
+                               (attempts > 1 ? 2u * (uint32_t)(attempts - 1) * 800u : 0u) +
+                               3000u;
     const TickType_t wait = pdMS_TO_TICKS(budget_ms);
     if (xSemaphoreTake(job->done, wait) != pdTRUE) {
         /* Every attempt and the retry delay fit this budget, so this only
@@ -717,32 +830,6 @@ esp_err_t weather_fetch_once(uint32_t timeout_ms)
 }
 
 /* ---- Formatting for content_page ----------------------------------------- */
-
-const char *weather_code_text(int code)
-{
-    switch (code) {
-    case 0: return "晴";
-    case 1: return "多云";
-    case 2: return "阴";
-    case 3: return "阴";
-    case 45: case 48: return "雾";
-    case 51: case 53: case 55: return "毛毛雨";
-    case 56: case 57: return "冻雨";
-    case 61: return "小雨";
-    case 63: return "中雨";
-    case 65: return "大雨";
-    case 66: case 67: return "冻雨";
-    case 71: return "小雪";
-    case 73: return "中雪";
-    case 75: case 77: return "大雪";
-    case 80: case 81: return "阵雨";
-    case 82: return "强阵雨";
-    case 85: case 86: return "阵雪";
-    case 95: return "雷阵雨";
-    case 96: case 99: return "雷雨";
-    default: return "未知";
-    }
-}
 
 /* "MON" -> "周一"; day 0..2 are replaced by 今天/明天/后天 before this runs. */
 static const char *weekday_zh(const char *name)
@@ -783,7 +870,7 @@ void weather_format_lines(const weather_cache_t *cache,
                                 ? (cache->temp_x10 + 5) / 10
                                 : (cache->temp_x10 - 5) / 10;
     /* Chinese order: condition first, then the temperature. */
-    strlcpy(main_line, weather_code_text(cache->code), main_size);
+    strlcpy(main_line, cache->text[0] != '\0' ? cache->text : "天气", main_size);
     strlcat(main_line, " ", main_size);
     append_int(main_line, main_size, temperature);
     strlcat(main_line, "°", main_size);

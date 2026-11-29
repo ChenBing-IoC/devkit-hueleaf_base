@@ -175,7 +175,7 @@ token 以明文保存在 NVS，作用是**局域网内防误操作**（例如别
 | 网络 | 显示连接状态与设备地址，扫描并连接 Wi-Fi |
 | 文本 | 输入文字，选择背景色、字色和字号，发送到屏幕 |
 | 图片 | 选择图片（可拖入或粘贴），调整后以六色抖动发送到屏幕；可选择替换三个存储槽位中的哪一个（并预览当前槽位内容）；可清空屏幕；「TF 卡内容库」可从卡内 `/eink` 导入裸帧到槽位，或把槽位导出到卡 |
-| 设置 | 填写电池额定容量（mAh），选择充电档位、低功耗策略、信息页便签 / 倒计时与天气坐标（Open-Meteo），并可立即刷新信息页或立即获取天气 |
+| 设置 | 填写电池额定容量（mAh），选择充电档位、低功耗策略、信息页便签 / 倒计时与天气城市 adcode、高德 Key，并可立即刷新信息页或立即获取天气 |
 
 图片标签页中可调整：
 
@@ -222,7 +222,7 @@ token 以明文保存在 NVS，作用是**局域网内防误操作**（例如别
 | 工作 | 有热点客户端连接，或 2 分钟内有网页请求、屏幕正在刷新 | 热点保持开启，正常提供网页服务 |
 | 低功耗（深睡） | 无客户端连接，且连续 2 分钟没有网络活动，按当前策略选择深睡 | 关闭热点、关闭射频，屏幕去掉 IP 小字并保持最后显示的页面（信息页去 IP 重画，图片则同一张图去 IP 重画，不换图），随后 MCU 进入深度睡眠，由 RTC 定时器按「唤醒间隔」唤醒（整机待机电流以实测为准，面板和 PMIC 仍在供电） |
 | 低功耗（浅睡） | 同上，但插着 USB 且策略为「自动」，或策略为「仅浅睡」 | 与旧版一致：MCU 轻睡眠，每 500 ms 轮询电源键，网页和 USB 控制台保持可用 |
-| 定时维护 | 深睡被定时器唤醒 | 不开热点，只用已保存的 STA 凭据联网（10 秒上限）校时并写回 PCF8563、记录电量、抓取 Open-Meteo 天气（每次 15 秒超时，传输失败重试一次，仍失败则保留旧缓存）；只有信息页在屏上且指纹变化时才整屏刷新一次（约 23 秒），图片在屏上时完全不碰屏、不换页；不加 IP 小字；并尝试向 TF 卡 `/sdcard/log/power.csv` 追加一行（挂载+写入+卸载 3 秒预算，卡不在则跳过）；整个会话 120 秒硬上限，然后继续深睡 |
+| 定时维护 | 深睡被定时器唤醒 | 不开热点，只用已保存的 STA 凭据联网（10 秒上限）校时并写回 PCF8563、记录电量、抓取高德天气（实况 + 4 天预报两次请求，每个请求 7.5 秒超时、失败各重试一次，最坏约 32 秒；仍失败则保留旧缓存）；只有信息页在屏上且指纹变化时才整屏刷新一次（约 23 秒），图片在屏上时完全不碰屏、不换页；不加 IP 小字；并尝试向 TF 卡 `/sdcard/log/power.csv` 追加一行（挂载+写入+卸载 3 秒预算，卡不在则跳过）；整个会话 120 秒硬上限，然后继续深睡 |
 | 关机 | 定时唤醒关闭时，低功耗持续 30 分钟且未接 USB；或未接 USB 且电量有效低于 5% | 通过 AXP2101 软件关机（等效按住电源键 4 秒），按住电源键 0.5 秒可重新开机 |
 
 - 任意网页请求（含 `index.html`、`/api/status` 轮询、图片上传）都会重置 2 分钟计时；手机连着热点时不会进入低功耗。
@@ -244,7 +244,7 @@ token 以明文保存在 NVS，作用是**局域网内防误操作**（例如别
 - `GET /api/power` 返回 `mode`、`interval_min`、`deep_ok`（电源键所在 GPIO25 能否作为深睡唤醒源）、`wake_pins`（25/4/28/23 四个引脚的自检结果）、`last_wake`（timer / timer+key / gpio / motion / poweron / reset）、`usb`、`batt`（SOC，无效为 -1）、`sleep_state`（当前状态 active / low / maint / off）。
 - `GET /api/imu` 返回加速度计运行态：`ok`、`present`、`x/y/z`（g）、`orientation`（portrait / landscape / faceup / facedown）、`events.flip` / `events.tap`、`int_ready`、`wake_armed`。
 - `GET /api/content` 返回信息页配置与最近绘制状态；`POST /api/content` 修改便签 / 倒计时；`POST /api/content/refresh` 立即重画（作业系统，约 23 秒）。字段见下文「信息页」。
-- `GET /api/weather` 返回天气配置与缓存；`POST /api/weather` 修改经纬度 / 城市标签 / 启用开关；`POST /api/weather/refresh` 立即抓取并重画（作业系统，约 30 秒）。字段与失败策略见下文「天气」。
+- `GET /api/weather` 返回天气配置与缓存；`POST /api/weather` 修改城市 adcode / 高德 Key / 城市标签 / 启用开关；`POST /api/weather/refresh` 立即抓取并重画（作业系统，约 23 秒刷新 + 最多约 32 秒抓取）。字段与失败策略见下文「天气」。
 - `POST /api/power` 提交 `{"mode":"auto|light|deep","interval_min":60}`（`0` 关闭定时唤醒，上限 10080 分钟），保存到 NVS 命名空间 `pwrmgr`，下一次进入低功耗时生效。
 
 相关参数都在 `examples/3.7einkDvb/main/power_mgr/power_mgr.h` 中，可按需修改：
@@ -256,7 +256,7 @@ token 以明文保存在 NVS，作用是**局域网内防误操作**（例如别
 | `POWER_WAKE_INTERVAL_MIN` | `60` | 深睡定时唤醒间隔（分钟）的首次开机默认值，`0` 关闭；之后以 NVS 中的值为准 |
 | `POWER_AUTO_OFF_MS` | `30 * 60 * 1000` | 仅当定时唤醒关闭时的自动关机时间，设为 `0` 关闭自动关机 |
 | `POWER_BATT_CUTOFF_PCT` | `5` | 电量有效且低于该百分比时保护关机 |
-| `POWER_MAINT_TOTAL_MS` | `120000` | 定时维护会话硬上限；包含最多两次 15 秒天气抓取与一次约 23 秒的信息页整屏刷新 |
+| `POWER_MAINT_TOTAL_MS` | `120000` | 定时维护会话硬上限；包含高德实况 + 预报两次请求（最坏约 32 秒）与一次约 23 秒的信息页整屏刷新 |
 
 #### 信息页（待机页）
 
@@ -264,7 +264,7 @@ token 以明文保存在 NVS，作用是**局域网内防误操作**（例如别
 
 - 顶部：大号数字日期 `11/29`（64 px），右侧 `周六` 与年份（`CST-8`，无夏令时）
 - 第二行：农历正名与节气，例如 `农历十月廿一 · 小雪 11/22起`，节气用红色并标出本段节气的起始日（闰月显示 `闰十月十一`）
-- 天气红框（48 px 主行）：`多云 12°`、`最高 15° / 最低 7°`、`今天 15/7  明天 14/6  后天 13/5`，底部 `14:20 更新`；没有缓存时退回单行 `天气 --` 占位。数据来自 Open-Meteo（免 API key，需要联网），配置与缓存保存在 NVS 命名空间 `weather`，掉电和深睡后仍显示上次结果
+- 天气红框（48 px 主行）：`多云 12°`、`最高 15° / 最低 7°`、`今天 15/7  明天 14/6  后天 13/5`，底部 `14:20 更新`；没有缓存时退回单行 `天气 --` 占位。数据来自高德天气（需要 Web 服务 Key，需要联网），配置与缓存保存在 NVS 命名空间 `weather`，掉电和深睡后仍显示上次结果
 - 倒计时：`距春节还有 62 天`（标签最多 5 个汉字）；当天显示 `今天是春节`，已过显示 `春节已过 3 天`
 - 两行便签，每行最多 21 个汉字（63 字节 UTF-8），可以中英文混排
 - 底部状态：`电量 82% · 192.168.4.1 · 60 分钟后唤醒`；电量低于 15% 时整行转红，低于 8% 再追加一行红色 `请充电`
@@ -281,19 +281,19 @@ token 以明文保存在 NVS，作用是**局域网内防误操作**（例如别
 - `GET /api/content` 返回 `{"ok":true,"enabled":true,"note":["...",""],"countdown_date":"2026-12-31","countdown_label":"TRIP","last_draw":1764...,"last_fingerprint":"1a2b3c4d","refreshed":false}`。`last_draw` 是 Unix 秒，`refreshed` 表示最近一次显示调用是否真的刷了屏。
 - `POST /api/content` 提交 `enabled`、`note`（最多 2 个、每个 32 个 ASCII）、`countdown_date`（`YYYY-MM-DD` 或空）、`countdown_label`（最多 16 个 ASCII）；字段可省略，省略即保留原值。
 - `POST /api/content/refresh` 空请求体，立即重画，走作业系统返回 `202` 和 `job`（`kind:"content"`），前端轮询 `/api/job` 等待约 23 秒的刷新完成。
-- `GET /api/weather` 返回天气配置与缓存；`POST /api/weather` 保存经纬度 / 标签 / 启用开关；`POST /api/weather/refresh` 抓取并重画（作业系统，`kind:"weather"`，约 30 秒）。字段与抓取策略见下文「天气」。
+- `GET /api/weather` 返回天气配置与缓存；`POST /api/weather` 保存城市 adcode / 高德 Key / 标签 / 启用开关；`POST /api/weather/refresh` 抓取并重画（作业系统，`kind:"weather"`，约 23 秒刷新 + 最多约 32 秒抓取）。字段与抓取策略见下文「天气」。
 
-#### 天气（Open-Meteo）
+#### 天气（高德）
 
-- 数据源固定为 Open-Meteo `https://api.open-meteo.com/v1/forecast`，无需 API key。请求只包含配置的经纬度、固定的字段列表和 `Asia/Shanghai` 时区参数；**不发送设备标识、SSID、账号或任何其他信息**。
-- 抓取时机：定时维护唤醒在 SNTP 校时之后、绘制信息页之前抓取一次（每次 15 秒超时，取剩余预算的较小值；传输失败自动重试一次）。**交互会话每次开机也会先校时、并在缓存超过 30 分钟时抓取一次天气**（`boot_sync_task`，页面画完后按指纹决定是否再刷一次），所以 USB 长期供电、从不深睡的设备也能保持天气和日期是新的；网页「立即获取天气」仍可手动触发。`enabled` 只控制抓取：关闭后维护唤醒和开机都不抓，屏上继续显示上一次成功缓存。
+- 数据源为高德 Web 服务天气 API `https://restapi.amap.com/v3/weather/weatherInfo`，需要在高德开放平台申请 **Web 服务** 类型的 Key（不是 JS API Key）。实况用 `extensions=base`、4 天预报用 `extensions=all`，每次抓取发两次请求；城市用 6 位 adcode，设置页可从内置城市列表选择（列表由 `tools/gen_amap_cities.py` 从 `tools/AMap_adcode_citycode.zip` 生成，共 736 个地级市 / 自治州 / 盟 / 地区 / 县级市 / 直辖市 / 港澳，重新生成用 `python tools/gen_amap_cities.py --write`）。请求只包含 Key、adcode 和扩展参数；**不发送设备标识、SSID、账号或任何其他信息**。
+- 抓取时机：定时维护唤醒在 SNTP 校时之后、绘制信息页之前抓取一次（调用方给 15 秒的一轮预算，两次请求各占一半，即每个请求 7.5 秒；传输失败每个请求各重试一次，因此最坏约 32 秒）。**交互会话每次开机也会先校时、并在缓存超过 30 分钟时抓取一次天气**（`boot_sync_task`，页面画完后按指纹决定是否再刷一次），所以 USB 长期供电、从不深睡的设备也能保持天气和日期是新的；网页「立即获取天气」仍可手动触发。`enabled` 只控制抓取：在设置页取消勾选并保存即可关闭，关闭后维护唤醒和开机都不抓，屏上继续显示上一次成功缓存。
 - 时间兜底：只要有一次天气请求成功，就会用 HTTPS 响应头里的 `Date` 校正系统时间并写回 RTC（证书已验证，utc 秒级）。SNTP 被防火墙挡掉（UDP 123）时，这一条仍能让时钟走准；两者都没有时，才会停在 RTC 或构建时间。
-- 失败策略：断网、DNS、TLS、HTTP 非 200、响应过大或 JSON 解析失败都只记录 `last_error`，保留上一次成功缓存和屏上内容，不做重试循环，也不影响按时深睡。
-- 屏上三行（框线仍为红色）：主行 `18C CLEAR`；明细行 `H 22 L 11 OBS 14:32`，`OBS` 是最近一次成功抓取的本地时间，时钟未知时显示 `OBS --`；预报行从 `TOD`（今天）开始最多 4 天。预报行在框内可用宽度（480 宽屏时约 380 像素）内绘制，放不下 4 天时按整词从末尾删减（通常显示 3 天），仍超宽才继续截断，不会溢出边框。城市标签只用于设置页和接口标识，不占屏上宽度。
-- WMO 天气码映射为不超过 10 个字符的英文：`CLEAR / PARTLY / CLOUDY / OVERCAST / FOG / DRIZZLE / RAIN / SHOWERS / SNOW / SLEET / STORM`，未知码为 `N/A`。
-- 缓存：当前温度（十分之一度）与天气码、今日高低温、未来 4 天的星期 / 高低温 / 天气码、观测时间（Unix 秒；系统时间早于 2020 年时记 0 表示未知）、最近错误与时间。配置与缓存都在 NVS 命名空间 `weather`。
-- `GET /api/weather` 返回 `{"ok":true,"enabled":true,"lat":39.9042,"lon":116.4074,"label":"BEIJING","has_data":true,"code":1,"text":"PARTLY","today_max":22,"today_min":11,"temp_c":18,"temp_x10":186,"forecast":[{"day":"TOD","weekday":"THU","code":1,"text":"PARTLY","max":22,"min":11}],"observed_at":1764,"age_s":300,"last_error":"","last_error_at":0}`；`age_s` 为数据年龄秒数（时间未知为 `-1`），`last_error` 为最近失败的简短错误码（如 `http 404`、`net error`、`parse`、`body too big`）。
-- `POST /api/weather` 提交 `{"lat":39.9,"lon":116.4,"label":"BEIJING","enabled":true}`；纬度 -90..90、经度 -180..180、标签最多 16 个 ASCII，字段可省略（省略即保留原值）。坐标以 ×10000 的整数存入 NVS。
+- 失败策略：断网、DNS、TLS、HTTP 非 200、响应过大、JSON 解析失败或高德返回 `status:"0"`（Key 无效 / 配额用尽 / Key 平台类型不对）都只记录 `last_error`，保留上一次成功缓存和屏上内容，不做重试循环，也不影响按时深睡。错误会缩写成 `key invalid`、`quota`、`too frequent`、`key type`、`amap <infocode>` 等短标签。
+- 屏上三行（框线仍为红色）：主行 `多云 12°`（高德中文天气 + 当前温度）；明细行 `最高 15° / 最低 7°`；预报行 `今天 15/7  明天 14/6  后天 13/5`。主行放不下时自动降低一级字号（48 → 32 → 16 px，例如 7 个汉字的 `大暴雨到特大暴雨`），不会压出红色边框；预报行在框内可用宽度（480 宽屏时约 380 像素）内绘制，放不下 4 天时按整词从末尾删减（通常显示 3 天），仍超宽才继续截断，不会溢出边框。城市 adcode 只用于接口，不占屏上宽度。
+- 高德返回的天气文本是中文（`晴` / `多云` / `雷阵雨伴有冰雹` …），直接缓存并显示，不再做 WMO 天气码映射；超过 31 字节时按 UTF-8 边界截断。
+- 缓存：当前温度（十分之一度）与中文天气、今日高低温、未来 4 天的星期 / 高低温 / 中文天气、观测时间（Unix 秒；系统时间早于 2020 年时记 0 表示未知）、最近错误与时间。配置与缓存都在 NVS 命名空间 `weather`。
+- `GET /api/weather` 返回 `{"ok":true,"enabled":true,"adcode":"110000","label":"BEIJING","key_set":true,"has_data":true,"text":"多云","today_max":15,"today_min":7,"temp_c":12,"temp_x10":120,"forecast":[{"day":"TOD","weekday":"SAT","text":"多云","max":15,"min":7}],"observed_at":1764,"age_s":300,"last_error":"","last_error_at":0}`；`key_set` 表示设备是否已保存高德 Key（Key 本身不会回显），`age_s` 为数据年龄秒数（时间未知为 `-1`），`last_error` 为最近失败的简短错误码（如 `key invalid`、`quota`、`http 403`、`net error`、`parse`、`body too big`）。
+- `POST /api/weather` 提交 `{"adcode":"110000","label":"BEIJING","enabled":true,"key":"..."}`；adcode 为 6 位数字（首位非 0），Key 为 8–64 个字母 / 数字 / `-` / `_`，标签最多 16 个 ASCII（不含引号和反斜杠；只用于设置页 / 接口标识，不参与抓取和显示），字段可省略（省略即保留原值）。`key` 传空字符串 `""` 表示清除设备上已保存的 Key（设置页有「清除已保存的 Key」按钮）。Key 只在设备 NVS 保存，不会出现在 `GET /api/weather` 中。
 
 ## 许可证
 

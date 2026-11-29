@@ -1578,7 +1578,7 @@ static esp_err_t content_refresh_post_handler(httpd_req_t *req)
     return send_job_json(req);
 }
 
-/* ---- Weather page (Open-Meteo) ------------------------------------------- */
+/* ---- Weather page (Amap) ------------------------------------------------- */
 
 static char s_weather_json[1400];
 
@@ -1587,14 +1587,6 @@ static int append_int_json(char *dst, size_t capacity, int used, long value)
     char text[24];
     const int n = snprintf(text, sizeof(text), "%ld", value);
     if (n < 0 || (size_t)n >= sizeof(text)) return -1;
-    return append_lit(dst, capacity, used, text);
-}
-
-/* Fixed-point degrees (x 10000) to the JSON number "39.9042". */
-static int append_coord(char *dst, size_t capacity, int used, int32_t e4)
-{
-    char text[24];
-    weather_coord_text(e4, text, sizeof(text));
     return append_lit(dst, capacity, used, text);
 }
 
@@ -1609,20 +1601,19 @@ static esp_err_t send_weather_json(httpd_req_t *req)
     const size_t capacity = sizeof(s_weather_json);
     int used = append_lit(json, capacity, 0, "{\"ok\":true,\"enabled\":");
     used = append_lit(json, capacity, used, cfg.enabled ? "true" : "false");
-    used = append_lit(json, capacity, used, ",\"lat\":");
-    used = append_coord(json, capacity, used, cfg.lat_e4);
-    used = append_lit(json, capacity, used, ",\"lon\":");
-    used = append_coord(json, capacity, used, cfg.lon_e4);
+    used = append_lit(json, capacity, used, ",\"adcode\":");
+    used = append_json_name(json, capacity, used, cfg.adcode);
     used = append_lit(json, capacity, used, ",\"label\":");
     used = append_json_name(json, capacity, used, cfg.label);
+    used = append_lit(json, capacity, used, ",\"key_set\":");
+    used = append_lit(json, capacity, used, cfg.key[0] != '\0' ? "true" : "false");
     used = append_lit(json, capacity, used, ",\"has_data\":");
     used = append_lit(json, capacity, used, cache.has_data ? "true" : "false");
-    used = append_lit(json, capacity, used, ",\"code\":");
-    used = append_int_json(json, capacity, used, cache.code);
-    used = append_lit(json, capacity, used, ",\"text\":\"");
-    used = append_lit(json, capacity, used,
-                      cache.has_data ? weather_code_text(cache.code) : "--");
-    used = append_lit(json, capacity, used, "\",\"today_max\":");
+    used = append_lit(json, capacity, used, ",\"text\":");
+    used = append_json_name(json, capacity, used,
+                            cache.has_data && cache.text[0] != '\0'
+                                ? cache.text : "--");
+    used = append_lit(json, capacity, used, ",\"today_max\":");
     used = append_int_json(json, capacity, used, cache.today_max);
     used = append_lit(json, capacity, used, ",\"today_min\":");
     used = append_int_json(json, capacity, used, cache.today_min);
@@ -1645,11 +1636,9 @@ static esp_err_t send_weather_json(httpd_req_t *req)
         used = append_lit(json, capacity, used, i == 0 ? "TOD" : cache.days[i].weekday);
         used = append_lit(json, capacity, used, "\",\"weekday\":\"");
         used = append_lit(json, capacity, used, cache.days[i].weekday);
-        used = append_lit(json, capacity, used, "\",\"code\":");
-        used = append_int_json(json, capacity, used, cache.days[i].code);
-        used = append_lit(json, capacity, used, ",\"text\":\"");
-        used = append_lit(json, capacity, used, weather_code_text(cache.days[i].code));
-        used = append_lit(json, capacity, used, "\",\"max\":");
+        used = append_lit(json, capacity, used, "\",\"text\":");
+        used = append_json_name(json, capacity, used, cache.days[i].text);
+        used = append_lit(json, capacity, used, ",\"max\":");
         used = append_int_json(json, capacity, used, cache.days[i].max_c);
         used = append_lit(json, capacity, used, ",\"min\":");
         used = append_int_json(json, capacity, used, cache.days[i].min_c);
@@ -1690,21 +1679,21 @@ static esp_err_t weather_post_handler(httpd_req_t *req)
 
     cJSON *root = cJSON_ParseWithOpts(body, NULL, true);
     bool valid = cJSON_IsObject(root);
-    const cJSON *lat = cJSON_GetObjectItemCaseSensitive(root, "lat");
-    const cJSON *lon = cJSON_GetObjectItemCaseSensitive(root, "lon");
+    const cJSON *adcode = cJSON_GetObjectItemCaseSensitive(root, "adcode");
+    const cJSON *apikey = cJSON_GetObjectItemCaseSensitive(root, "key");
     const cJSON *label = cJSON_GetObjectItemCaseSensitive(root, "label");
     const cJSON *enabled = cJSON_GetObjectItemCaseSensitive(root, "enabled");
-    if (lat) {
-        valid = valid && cJSON_IsNumber(lat) &&
-                lat->valuedouble >= -90.0 && lat->valuedouble <= 90.0;
-        if (valid) cfg.lat_e4 = (int32_t)(lat->valuedouble * 10000.0 +
-                                          (lat->valuedouble >= 0 ? 0.5 : -0.5));
+    if (adcode) {
+        valid = valid && cJSON_IsString(adcode) && weather_adcode_ok(adcode->valuestring);
+        if (valid) strlcpy(cfg.adcode, adcode->valuestring, sizeof(cfg.adcode));
     }
-    if (lon) {
-        valid = valid && cJSON_IsNumber(lon) &&
-                lon->valuedouble >= -180.0 && lon->valuedouble <= 180.0;
-        if (valid) cfg.lon_e4 = (int32_t)(lon->valuedouble * 10000.0 +
-                                          (lon->valuedouble >= 0 ? 0.5 : -0.5));
+    if (apikey) {
+        /* An empty string clears the saved key; any other value must be a
+         * well-formed Amap Web-service key. */
+        const bool is_string = cJSON_IsString(apikey);
+        const char *value = is_string ? apikey->valuestring : NULL;
+        valid = valid && is_string && (value[0] == '\0' || weather_key_ok(value));
+        if (valid) strlcpy(cfg.key, value, sizeof(cfg.key));
     }
     if (label) {
         valid = valid && cJSON_IsString(label) && weather_label_ok(label->valuestring);
@@ -1717,7 +1706,8 @@ static esp_err_t weather_post_handler(httpd_req_t *req)
     cJSON_Delete(root);
     if (!valid) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                            "lat -90..90, lon -180..180, label (16 ASCII), enabled");
+                            "adcode (6 digits), key (8-64 ASCII or \"\" to clear), "
+                            "label (16 ASCII), enabled");
         return ESP_FAIL;
     }
     const esp_err_t err = weather_config_set(&cfg);
