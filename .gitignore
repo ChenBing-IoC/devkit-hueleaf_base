@@ -15,3 +15,14 @@ sdkconfig.old
 examples/3.7einkDvb/tools/*.deb
 examples/3.7einkDvb/tools/*.tar.gz
 examples/3.7einkDvb/tools/fonts/
+
+# ESP-IDF 激活脚本（export.ps1 / activate.py）在仓库根目录落下的临时文件
+esp_idf_activate_*/
+tmp*idf_*
+
+# Python 工具脚本的字节码缓存
+__pycache__/
+
+# sdkconfig 由 kconfgen 按 IDF 版本生成，两台机器版本不同（5.5.5 / 5.5.6），
+# 提交会造成来回改写；项目设置集中在 sdkconfig.defaults。
+examples/*/sdkconfig

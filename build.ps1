@@ -3,19 +3,21 @@
 #         .\build.ps1 -Project examples\xxx # builds another example
 [CmdletBinding()]
 param(
-    [string]$Project = 'examples\3.7einkDvb'
+    [string]$Project = 'examples\3.7einkDvb',
+    [string]$IdfProfile = ''
 )
 
 $ErrorActionPreference = 'Stop'
 
-$activation = Get-ChildItem 'C:\Espressif\tools\Microsoft.v*.PowerShell_profile.ps1' -ErrorAction SilentlyContinue |
-    Sort-Object Name -Descending | Select-Object -First 1
-if (-not $activation) { throw 'ESP-IDF activation script not found under C:\Espressif\tools' }
-
-. $activation.FullName | Out-Null
+. (Join-Path $PSScriptRoot 'idf-env.ps1')
+Enable-IdfEnvironment -Explicit $IdfProfile -Project $Project
 
 $proj = Join-Path $PSScriptRoot $Project
 if (-not (Test-Path (Join-Path $proj 'CMakeLists.txt'))) { throw "not an ESP-IDF project: $proj" }
 
-idf.py -C $proj build
+if ($global:IdfPy) {
+    & $global:IdfPython $global:IdfPy -C $proj build
+} else {
+    idf.py -C $proj build
+}
 exit $LASTEXITCODE

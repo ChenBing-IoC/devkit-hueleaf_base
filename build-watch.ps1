@@ -17,6 +17,7 @@ param(
     [string]$Project = 'examples\3.7einkDvb',
     [int]$DebounceSeconds = 3,
     [int]$PollMilliseconds = 1000,
+    [string]$IdfProfile = '',
     [switch]$NoInitialBuild
 )
 
@@ -32,11 +33,10 @@ $histPath   = Join-Path $outDir 'history.log'
 $beatPath   = Join-Path $outDir 'heartbeat.txt'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-# Activate the ESP-IDF environment (native Windows install, see AGENTS.md)
-$activation = Get-ChildItem 'C:\Espressif\tools\Microsoft.v*.PowerShell_profile.ps1' -ErrorAction SilentlyContinue |
-    Sort-Object Name -Descending | Select-Object -First 1
-if (-not $activation) { throw 'ESP-IDF activation script not found under C:\Espressif\tools' }
-. $activation.FullName | Out-Null
+# Activate the ESP-IDF environment. The install path differs per machine, so
+# idf-env.ps1 auto-detects it; pass -IdfProfile if the search misses.
+. (Join-Path $root 'idf-env.ps1')
+Enable-IdfEnvironment -Explicit $IdfProfile -Project $Project
 
 function Get-SourceStamp {
     $files = @(Get-ChildItem (Join-Path $proj 'main') -Recurse -File -ErrorAction SilentlyContinue)
@@ -59,7 +59,11 @@ function Invoke-BuildNow {
     # is captured into the log instead of aborting the watcher.
     $old = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    $text = & idf.py -C $proj build 2>&1 | Out-String -Width 400
+    if ($global:IdfPy) {
+        $text = & $global:IdfPython $global:IdfPy -C $proj build 2>&1 | Out-String -Width 400
+    } else {
+        $text = & idf.py -C $proj build 2>&1 | Out-String -Width 400
+    }
     $code = $LASTEXITCODE
     $ErrorActionPreference = $old
 
