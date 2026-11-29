@@ -18,11 +18,14 @@ typedef struct {
  * untouched on failure. */
 bool lunar_from_gregorian(int year, int month, int day, lunar_date_t *out);
 
-/* English name of the solar term in effect on this local (UTC+8) calendar
- * day, e.g. "MINOR SNOW". A term that starts anywhere during the day is used
- * for the whole day, matching printed almanacs. Returns false outside
- * 1900..2100 or when the name buffer is too small. */
+/* Chinese name of the solar term in effect on this local (UTC+8) calendar
+ * day, e.g. "小雪". A term that starts anywhere during the day is used for
+ * the whole day, matching printed almanacs. Returns false outside 1900..2100
+ * or when the name buffer is too small. */
 bool lunar_solar_term_name(int year, int month, int day, char *name, size_t size);
+
+/* "十月十一" / "闰十月十一" (15 bytes plus the terminator at most). */
+bool lunar_month_day_text(int month, int day, bool leap, char *dst, size_t size);
 
 /* Strict YYYY-MM-DD parser for 1900-01-01..2100-12-31. */
 bool lunar_parse_date(const char *text, int *year, int *month, int *day);

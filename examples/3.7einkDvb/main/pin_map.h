@@ -6,8 +6,8 @@
 #ifndef EINK_ROTATION
 #define EINK_ROTATION 0 /* 0 or 180 degrees 更改此处设置默认屏幕方向 */
 #endif
-/* 左上角按键（低电平按下，内部上拉）。唤醒状态下切换下一张缓存图片，
- * 并重新开始低功耗计时；不会旋转屏幕。 */
+/* 左上角按键（低电平按下，内部上拉）。短按：信息页→图片、图片→下一张；
+ * 长按 800 ms：回到信息页。按键同时重新开始低功耗计时；不会旋转屏幕。 */
 #define EINK_PICTURE_BUTTON GPIO_NUM_28
 #define EINK_PICTURE_BUTTON_ACTIVE_LEVEL 0
 /* 旧名称，保留给已有代码使用 */

@@ -7,9 +7,11 @@
 #include <time.h>
 
 #include "axp2101.h"
+#include "cjk_font.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "lunar.h"
+#include "netcfg.h"
 #include "nvs.h"
 #include "power_mgr.h"
 #include "screen_driver.h"
@@ -19,7 +21,6 @@
 static const char *TAG = "content";
 
 #define CONTENT_NVS_NS     "content"
-#define CONTENT_KEY_ENABLE "enabled"
 #define CONTENT_KEY_NOTE0  "note0"
 #define CONTENT_KEY_NOTE1  "note1"
 #define CONTENT_KEY_DATE   "cd_date"
@@ -27,62 +28,28 @@ static const char *TAG = "content";
 #define CONTENT_KEY_FP     "fp"
 #define CONTENT_KEY_AT     "at"
 
-/* Same 5x7 column-major font as screen_ui.c (bit0 = top row). */
-static const uint8_t k_font[96][5] = {
-    {0,0,0,0,0}, {0,0,0x5F,0,0}, {0,7,0,7,0}, {0x14,0x7F,0x14,0x7F,0x14},
-    {0x24,0x2A,0x7F,0x2A,0x12}, {0x23,0x13,0x08,0x64,0x62}, {0x36,0x49,0x55,0x22,0x50},
-    {0,5,3,0,0}, {0,0x1C,0x22,0x41,0}, {0,0x41,0x22,0x1C,0}, {0x14,8,0x3E,8,0x14},
-    {8,8,0x3E,8,8}, {0,0x50,0x30,0,0}, {8,8,8,8,8}, {0,0x60,0x60,0,0},
-    {0x20,0x10,8,4,2}, {0x3E,0x51,0x49,0x45,0x3E}, {0,0x42,0x7F,0x40,0},
-    {0x42,0x61,0x51,0x49,0x46}, {0x21,0x41,0x45,0x4B,0x31}, {0x18,0x14,0x12,0x7F,0x10},
-    {0x27,0x45,0x45,0x45,0x39}, {0x3C,0x4A,0x49,0x49,0x30}, {1,0x71,9,5,3},
-    {0x36,0x49,0x49,0x49,0x36}, {6,0x49,0x49,0x29,0x1E}, {0,0x36,0x36,0,0},
-    {0,0x56,0x36,0,0}, {8,0x14,0x22,0x41,0}, {0x14,0x14,0x14,0x14,0x14},
-    {0,0x41,0x22,0x14,8}, {2,1,0x51,9,6}, {0x32,0x49,0x79,0x41,0x3E},
-    {0x7E,0x11,0x11,0x11,0x7E}, {0x7F,0x49,0x49,0x49,0x36}, {0x3E,0x41,0x41,0x41,0x22},
-    {0x7F,0x41,0x41,0x22,0x1C}, {0x7F,0x49,0x49,0x49,0x41}, {0x7F,9,9,9,1},
-    {0x3E,0x41,0x49,0x49,0x7A}, {0x7F,8,8,8,0x7F}, {0,0x41,0x7F,0x41,0},
-    {0x20,0x40,0x41,0x3F,1}, {0x7F,8,0x14,0x22,0x41}, {0x7F,0x40,0x40,0x40,0x40},
-    {0x7F,2,0x0C,2,0x7F}, {0x7F,4,8,0x10,0x7F}, {0x3E,0x41,0x41,0x41,0x3E},
-    {0x7F,9,9,9,6}, {0x3E,0x41,0x51,0x21,0x5E}, {0x7F,9,0x19,0x29,0x46},
-    {0x46,0x49,0x49,0x49,0x31}, {1,1,0x7F,1,1}, {0x3F,0x40,0x40,0x40,0x3F},
-    {0x1F,0x20,0x40,0x20,0x1F}, {0x3F,0x40,0x38,0x40,0x3F}, {0x63,0x14,8,0x14,0x63},
-    {7,8,0x70,8,7}, {0x61,0x51,0x49,0x45,0x43}, {0,0x7F,0x41,0x41,0},
-    {2,4,8,0x10,0x20}, {0,0x41,0x41,0x7F,0}, {4,2,1,2,4}, {0x40,0x40,0x40,0x40,0x40},
-    {0,1,2,4,0}, {0x20,0x54,0x54,0x54,0x78}, {0x7F,0x48,0x44,0x44,0x38},
-    {0x38,0x44,0x44,0x44,0x20}, {0x38,0x44,0x44,0x48,0x7F}, {0x38,0x54,0x54,0x54,0x18},
-    {8,0x7E,9,1,2}, {0x0C,0x52,0x52,0x52,0x3E}, {0x7F,8,4,4,0x78},
-    {0,0x44,0x7D,0x40,0}, {0x20,0x40,0x44,0x3D,0}, {0x7F,0x10,0x28,0x44,0},
-    {0,0x41,0x7F,0x40,0}, {0x7C,4,0x18,4,0x78}, {0x7C,8,4,4,0x78},
-    {0x38,0x44,0x44,0x44,0x38}, {0x7C,0x14,0x14,0x14,8}, {8,0x14,0x14,0x18,0x7C},
-    {0x7C,8,4,4,8}, {0x48,0x54,0x54,0x54,0x20}, {4,0x3F,0x44,0x40,0x20},
-    {0x3C,0x40,0x40,0x20,0x7C}, {0x1C,0x20,0x40,0x20,0x1C}, {0x3C,0x40,0x30,0x40,0x3C},
-    {0x44,0x28,0x10,0x28,0x44}, {0x0C,0x50,0x50,0x50,0x3C}, {0x44,0x64,0x54,0x4C,0x44},
-    {0,8,0x36,0x41,0}, {0,0,0x7F,0,0}, {0,0x41,0x36,8,0}, {8,4,8,0x10,8}, {0,0,0,0,0},
-};
+/* One bitmap glyph cell is 16 px tall; every size on the page is a whole
+ * multiple of it, so a pixel is always one panel pixel wide (no shimmer). */
+#define FONT_H        16
+#define SCALE_DATE     4   /* 64 px: 11/29 */
+#define SCALE_HERO     3   /* 48 px: weather main line */
+#define SCALE_LUNAR    2   /* 32 px: lunar date, countdown */
+#define SCALE_BODY     1   /* 16 px: details, notes, status */
 
-#define FONT_W 5
-#define FONT_H 7
-#define CELL_W (FONT_W + 1)
+/* Longest line is the status strip, about 40 cells. */
+#define RUN_CELLS     48
 
-#define SCALE_DATE   4
-#define SCALE_CLOCK  4
-#define SCALE_SMALL  3
-#define SCALE_COUNT  4
-#define SCALE_NOTE   2
-#define SCALE_STATUS 2
-
-static const char *const k_weekday[7] = {
-    "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT",
-};
-static const char *const k_month[12] = {
-    "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
-    "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
-};
+typedef struct {
+    uint32_t cp[RUN_CELLS];
+    const uint8_t *glyph[RUN_CELLS];
+    uint8_t w[RUN_CELLS];
+    uint8_t n;
+    int width;            /* pixels at scale 1 */
+} text_run_t;
 
 /* Weather block; weather_publish_page() fills it from the cache before a draw.
  * Empty detail and forecast select the single-line placeholder. */
-static char s_weather_main[CONTENT_WEATHER_MAIN_MAX + 1] = "WEATHER --";
+static char s_weather_main[CONTENT_WEATHER_MAIN_MAX + 1] = "天气 --";
 static char s_weather_detail[CONTENT_WEATHER_DETAIL_MAX + 1];
 static char s_weather_forecast[CONTENT_WEATHER_FORECAST_MAX + 1];
 static volatile bool s_refreshed;
@@ -90,26 +57,24 @@ static volatile bool s_refreshed;
 /* Strings shown by the current draw, independent of layout. */
 typedef struct {
     char iso[11];
-    char date[24];
-    char clock[16];
-    char lunar[24];
-    char term[24];
-    char weather[24];
-    char weather_detail[40];
-    char weather_forecast[80];
-    char countdown[28];
-    char label[20];
-    char note[CONTENT_NOTE_LINES][34];
-    char status[64];
-    bool has_label;
+    char date[8];                                   /* "11/29" */
+    char weekday[12];                               /* "周六" */
+    char year[16];                                  /* "2026 年" */
+    char lunar[32];                                 /* "农历十月十一" */
+    char term[24];                                  /* "小雪 11/22起" */
+    char weather[CONTENT_WEATHER_MAIN_MAX + 1];
+    char weather_detail[CONTENT_WEATHER_DETAIL_MAX + 1];
+    char weather_forecast[CONTENT_WEATHER_FORECAST_MAX + 1];
+    char clock[20];                                 /* "14:20 更新" */
+    char ap[48];                                    /* provisioning line, AP mode */
+    char countdown[48];
+    char note[CONTENT_NOTE_LINES][CONTENT_NOTE_MAX + 1];
     bool has_note[CONTENT_NOTE_LINES];
     bool has_countdown;
     bool with_status;
     bool lunar_valid;
-    bool lunar_leap;
     bool low;          /* soc < 15 %: highlight the status strip */
     bool charge_me;    /* soc < 8 %: extra red line */
-    int lunar_year, lunar_month, lunar_day;
     int days;
     int soc;           /* -1 when the gauge cannot be read */
 } content_snapshot_t;
@@ -118,21 +83,26 @@ static content_snapshot_t s_snap;
 
 /* Layout in the rotated logical space; the stream maps panel pixels into it. */
 typedef struct {
-    int ui_w, ui_h;
-    int date_x, date_y, date_w;
-    int clock_x, clock_y, clock_w;
-    int lunar_x, lunar_y, lunar_w;
-    int term_x, term_y, term_w;
-    int weather_x, weather_y, weather_w;
-    int detail_x, detail_y, detail_w, detail_scale;
-    int forecast_x, forecast_y, forecast_w, forecast_scale;
-    bool weather_split;
-    int count_x, count_y, count_w;
-    int label_x, label_y, label_w;
-    int note_x, note0_y, note1_y, note_w[CONTENT_NOTE_LINES];
-    int status_x, status_y, status_w;
-    int charge_x, charge_y, charge_w;
+    int ui_w, ui_h, margin;
+    int date_x, date_y;
+    int weekday_x, weekday_y;
+    int year_x, year_y;
+    int lunar_x, lunar_y;
+    int sep_x, term_x;
+    int div_y, rule_y;
     int box_x0, box_y0, box_x1, box_y1;
+    int weather_x, weather_y;
+    int detail_x, detail_y;
+    int forecast_x, forecast_y;
+    int updated_x, updated_y;
+    int count_x, count_y;
+    int note_x, note_y[CONTENT_NOTE_LINES];
+    int status_x, status_y;
+    int ap_x, ap_y;
+    int charge_x, charge_y;
+    text_run_t date, weekday, year, lunar, sep, term;
+    text_run_t weather, detail, forecast, updated;
+    text_run_t count, note[CONTENT_NOTE_LINES], status, ap, charge;
 } page_layout_t;
 
 static page_layout_t s_layout;
@@ -147,42 +117,124 @@ typedef struct {
 
 static page_stream_t s_stream;
 
-/* ---- Small 5x7 text engine ----------------------------------------------- */
+/* ---- UTF-8 text runs ------------------------------------------------------ */
 
-static int font_index(char c)
+/* Decodes one codepoint. Invalid sequences become U+FFFD and advance one byte,
+ * so a malformed note can never stall the loop. */
+static int utf8_next(const char **cursor, uint32_t *cp)
 {
-    if (c < 32 || c > 126) return 0;
-    return c - 32;
+    const unsigned char *s = (const unsigned char *)*cursor;
+    if (s[0] == 0) return 0;
+
+    uint32_t value;
+    unsigned extra;
+    if (s[0] < 0x80) {
+        *cp = s[0];
+        *cursor += 1;
+        return 1;
+    } else if ((s[0] & 0xE0) == 0xC0) {
+        extra = 1;
+        value = s[0] & 0x1F;
+    } else if ((s[0] & 0xF0) == 0xE0) {
+        extra = 2;
+        value = s[0] & 0x0F;
+    } else if ((s[0] & 0xF8) == 0xF0) {
+        extra = 3;
+        value = s[0] & 0x07;
+    } else {
+        *cp = 0xFFFD;
+        *cursor += 1;
+        return 1;
+    }
+    for (unsigned i = 1; i <= extra; ++i) {
+        if ((s[i] & 0xC0) != 0x80) {
+            *cp = 0xFFFD;
+            *cursor += 1;
+            return 1;
+        }
+        value = (value << 6) | (s[i] & 0x3F);
+    }
+    if (value < 0x80 || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF)) {
+        *cp = 0xFFFD;
+        *cursor += 1;
+        return 1;
+    }
+    *cp = value;
+    *cursor += extra + 1;
+    return (int)(extra + 1);
 }
 
-static bool glyph_pixel(char c, int gx, int gy)
+static void run_build(text_run_t *run, const char *text)
 {
-    if (gx < 0 || gx >= FONT_W || gy < 0 || gy >= FONT_H) return false;
-    return ((k_font[font_index(c)][gx] >> gy) & 1) != 0;
+    run->n = 0;
+    run->width = 0;
+    if (!text) return;
+
+    const char *cursor = text;
+    while (*cursor && run->n < RUN_CELLS) {
+        uint32_t cp = 0;
+        if (utf8_next(&cursor, &cp) <= 0) break;
+        if (cp < 0x20 || cp == 0x7F) cp = ' ';
+        const int width = cjk_font_width(cp);
+        run->cp[run->n] = cp;
+        run->w[run->n] = (uint8_t)width;
+        run->glyph[run->n] = cjk_font_glyph(cp, NULL);
+        run->width += width;
+        ++run->n;
+    }
+    while (run->n > 0 && run->cp[run->n - 1] == ' ') {
+        run->width -= run->w[--run->n];
+    }
 }
 
-static int text_width(const char *text, int scale)
+/* Drops whole words (then single cells) until the line fits. The weather
+ * forecast loses whole days instead of being cut mid-number. */
+static void run_fit(text_run_t *run, int max_px)
 {
-    const int length = (int)strlen(text);
-    return length > 0 ? length * CELL_W * scale - scale : 0;
+    while (run->n > 0 && run->width > max_px) {
+        int cut = run->n - 1;
+        while (cut > 0 && run->cp[cut - 1] != ' ') --cut;
+        run->n = (uint8_t)cut;
+        while (run->n > 0 && run->cp[run->n - 1] == ' ') --run->n;
+        run->width = 0;
+        for (int i = 0; i < run->n; ++i) run->width += run->w[i];
+    }
 }
 
-static bool glyph_at(const char *text, int width, int x0, int y0, int scale,
+static bool glyph_at(const text_run_t *run, int x0, int y0, int scale,
                      int x, int y)
 {
-    if (!text || !text[0] || width <= 0) return false;
-    if (x < x0 || x >= x0 + width) return false;
+    if (run->n == 0 || run->width <= 0) return false;
+    if (x < x0 || x >= x0 + run->width * scale) return false;
     if (y < y0 || y >= y0 + FONT_H * scale) return false;
+
     const int lx = (x - x0) / scale;
-    const int index = lx / CELL_W;
-    const int ox = lx % CELL_W;
-    if (index < 0 || ox >= FONT_W) return false;
-    return glyph_pixel(text[index], ox, (y - y0) / scale);
+    const int gy = (y - y0) / scale;
+    int start = 0;
+    for (int i = 0; i < run->n; ++i) {
+        const int cell = run->w[i];
+        if (lx < start + cell) {
+            const int ox = lx - start;
+            const uint8_t *glyph = run->glyph[i];
+            if (!glyph) {
+                /* Missing glyph: a hollow box keeps the line's rhythm. */
+                return ox == 0 || ox == cell - 1 || gy == 0 || gy == FONT_H - 1;
+            }
+            if (cell == 8) {
+                return ((glyph[gy] >> (7 - ox)) & 1) != 0;
+            }
+            const uint16_t row = (uint16_t)(glyph[gy * 2] |
+                                            (glyph[gy * 2 + 1] << 8));
+            return ((row >> (15 - ox)) & 1) != 0;
+        }
+        start += cell;
+    }
+    return false;
 }
 
-static int centered_x(int width, int ui_w)
+static int center_x(const text_run_t *run, int scale, int ui_w)
 {
-    const int x = (ui_w - width) / 2;
+    const int x = (ui_w - run->width * scale) / 2;
     return x < 0 ? 0 : x;
 }
 
@@ -194,18 +246,20 @@ static void copy_text(char *dst, size_t size, const char *src)
     dst[length] = '\0';
 }
 
-/* Printable ASCII only; anything else becomes a space and trailing spaces are
- * dropped, so a malformed source cannot paint a control glyph. */
-static void copy_ascii(char *dst, size_t size, const char *src)
+/* Keeps multi-byte sequences intact; only ASCII control bytes are replaced. */
+static void copy_utf8(char *dst, size_t size, const char *src)
 {
-    size_t length = src ? strlen(src) : 0;
-    if (length >= size) length = size - 1;
-    for (size_t i = 0; i < length; ++i) {
-        const unsigned char c = (unsigned char)src[i];
-        dst[i] = (c >= 0x20 && c <= 0x7E) ? (char)c : ' ';
+    if (!src) {
+        if (size) dst[0] = '\0';
+        return;
     }
-    dst[length] = '\0';
-    while (length > 0 && dst[length - 1] == ' ') dst[--length] = '\0';
+    size_t out = 0;
+    for (const char *p = src; *p && out + 1 < size; ++p) {
+        const unsigned char c = (unsigned char)*p;
+        dst[out++] = (c < 0x20 || c == 0x7F) ? ' ' : (char)c;
+    }
+    dst[out] = '\0';
+    while (out > 0 && dst[out - 1] == ' ') dst[--out] = '\0';
 }
 
 /* ---- Configuration ------------------------------------------------------- */
@@ -221,11 +275,16 @@ static void nvs_read_str(nvs_handle_t nvs, const char *key, char *dst, size_t si
 static bool text_ok(const char *text, size_t max)
 {
     if (!text) return false;
-    const size_t length = strlen(text);
-    if (length > max) return false;
-    for (size_t i = 0; i < length; ++i) {
-        const unsigned char c = (unsigned char)text[i];
-        if (c < 0x20 || c > 0x7E || c == '"' || c == '\\') return false;
+    if (strlen(text) > max) return false;
+
+    const char *cursor = text;
+    while (*cursor) {
+        uint32_t cp = 0;
+        const int used = utf8_next(&cursor, &cp);
+        if (used <= 0) break;
+        if (cp == 0xFFFD) return false;              /* malformed sequence */
+        if (cp < 0x20 || cp == 0x7F) return false;   /* control characters */
+        if (cp == '"' || cp == '\\') return false;   /* echoed by the JSON API */
     }
     return true;
 }
@@ -239,17 +298,12 @@ esp_err_t content_config_get(content_config_t *out)
 {
     if (!out) return ESP_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
-    out->enabled = true;
 
     nvs_handle_t nvs;
     const esp_err_t err = nvs_open(CONTENT_NVS_NS, NVS_READONLY, &nvs);
     if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
     if (err != ESP_OK) return err;
 
-    uint8_t enabled = 1;
-    if (nvs_get_u8(nvs, CONTENT_KEY_ENABLE, &enabled) == ESP_OK) {
-        out->enabled = enabled != 0;
-    }
     nvs_read_str(nvs, CONTENT_KEY_NOTE0, out->note[0], sizeof(out->note[0]));
     nvs_read_str(nvs, CONTENT_KEY_NOTE1, out->note[1], sizeof(out->note[1]));
     nvs_read_str(nvs, CONTENT_KEY_DATE, out->countdown_date,
@@ -275,8 +329,7 @@ esp_err_t content_config_set(const content_config_t *cfg)
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(CONTENT_NVS_NS, NVS_READWRITE, &nvs);
     if (err != ESP_OK) return err;
-    err = nvs_set_u8(nvs, CONTENT_KEY_ENABLE, cfg->enabled ? 1 : 0);
-    if (err == ESP_OK) err = nvs_set_str(nvs, CONTENT_KEY_NOTE0, cfg->note[0]);
+    err = nvs_set_str(nvs, CONTENT_KEY_NOTE0, cfg->note[0]);
     if (err == ESP_OK) err = nvs_set_str(nvs, CONTENT_KEY_NOTE1, cfg->note[1]);
     if (err == ESP_OK) err = nvs_set_str(nvs, CONTENT_KEY_DATE, cfg->countdown_date);
     if (err == ESP_OK) err = nvs_set_str(nvs, CONTENT_KEY_LABEL, cfg->countdown_label);
@@ -291,12 +344,12 @@ void content_page_set_weather_lines(const char *main_line, const char *detail_li
     char main_text[CONTENT_WEATHER_MAIN_MAX + 1];
     char detail_text[CONTENT_WEATHER_DETAIL_MAX + 1];
     char forecast_text[CONTENT_WEATHER_FORECAST_MAX + 1];
-    copy_ascii(main_text, sizeof(main_text), main_line);
-    copy_ascii(detail_text, sizeof(detail_text), detail_line);
-    copy_ascii(forecast_text, sizeof(forecast_text), forecast_line);
+    copy_utf8(main_text, sizeof(main_text), main_line);
+    copy_utf8(detail_text, sizeof(detail_text), detail_line);
+    copy_utf8(forecast_text, sizeof(forecast_text), forecast_line);
 
     if (main_text[0] == '\0') {
-        copy_text(s_weather_main, sizeof(s_weather_main), "WEATHER --");
+        copy_text(s_weather_main, sizeof(s_weather_main), "天气 --");
         s_weather_detail[0] = '\0';
         s_weather_forecast[0] = '\0';
         return;
@@ -313,6 +366,10 @@ void content_page_set_weather(const char *text)
 
 /* ---- Snapshot and fingerprint -------------------------------------------- */
 
+static const char *const k_weekday[7] = {
+    "周日", "周一", "周二", "周三", "周四", "周五", "周六",
+};
+
 static void snapshot_build(const content_config_t *cfg, bool with_status,
                            content_snapshot_t *snap)
 {
@@ -325,8 +382,6 @@ static void snapshot_build(const content_config_t *cfg, bool with_status,
     snap->soc = soc >= 0 ? soc : -1;
     snap->low = snap->soc >= 0 && snap->soc < 15;
     snap->charge_me = snap->soc >= 0 && snap->soc < 8;
-    snap->has_label = cfg->countdown_label[0] != '\0';
-    copy_text(snap->label, sizeof(snap->label), cfg->countdown_label);
     for (int i = 0; i < CONTENT_NOTE_LINES; ++i) {
         copy_text(snap->note[i], sizeof(snap->note[i]), cfg->note[i]);
         snap->has_note[i] = snap->note[i][0] != '\0';
@@ -350,50 +405,94 @@ static void snapshot_build(const content_config_t *cfg, bool with_status,
     char work[64];
     (void)snprintf(work, sizeof(work), "%04d-%02d-%02d", year, month, day);
     copy_text(snap->iso, sizeof(snap->iso), work);
-
-    const int weekday = ((local.tm_wday % 7) + 7) % 7;
-    (void)snprintf(work, sizeof(work), "%.3s %02d %.3s %04d",
-                   k_weekday[weekday], day, k_month[(month - 1 + 12) % 12], year);
+    (void)snprintf(work, sizeof(work), "%02d/%02d", month, day);
     copy_text(snap->date, sizeof(snap->date), work);
 
-    (void)snprintf(work, sizeof(work), "UPDATED %02d:%02d", local.tm_hour, local.tm_min);
+    const int weekday = ((local.tm_wday % 7) + 7) % 7;
+    copy_text(snap->weekday, sizeof(snap->weekday), k_weekday[weekday]);
+    (void)snprintf(work, sizeof(work), "%04d 年", year);
+    copy_text(snap->year, sizeof(snap->year), work);
+    (void)snprintf(work, sizeof(work), "%02d:%02d 更新", local.tm_hour, local.tm_min);
     copy_text(snap->clock, sizeof(snap->clock), work);
 
+    /* AP-only (no router link): keep the credentials on the page so a phone
+     * can join without the old setup screen. Empty once STA is up. */
+    if (wifi_mgr_is_ap_up() && !wifi_mgr_is_sta_up()) {
+        char pass[40];
+        if (netcfg_get_ap_password(pass, sizeof(pass)) == ESP_OK && pass[0]) {
+            (void)snprintf(work, sizeof(work), "配网 %s / %s", WIFI_AP_SSID, pass);
+            copy_text(snap->ap, sizeof(snap->ap), work);
+        }
+    }
+
     lunar_date_t lunar;
-    if (lunar_from_gregorian(year, month, day, &lunar)) {
+    char lunar_md[16];
+    if (lunar_from_gregorian(year, month, day, &lunar) &&
+        lunar_month_day_text(lunar.month, lunar.day, lunar.leap,
+                             lunar_md, sizeof(lunar_md))) {
         snap->lunar_valid = true;
-        snap->lunar_year = lunar.year;
-        snap->lunar_month = lunar.month;
-        snap->lunar_day = lunar.day;
-        snap->lunar_leap = lunar.leap;
-        (void)snprintf(work, sizeof(work), "LUNAR %s%d-%d",
-                       lunar.leap ? "L " : "", lunar.month, lunar.day);
+        (void)snprintf(work, sizeof(work), "农历%s", lunar_md);
         copy_text(snap->lunar, sizeof(snap->lunar), work);
     } else {
-        copy_text(snap->lunar, sizeof(snap->lunar), "LUNAR --");
+        copy_text(snap->lunar, sizeof(snap->lunar), "农历 --");
     }
 
     char term[24];
     if (lunar_solar_term_name(year, month, day, term, sizeof(term))) {
-        copy_text(snap->term, sizeof(snap->term), term);
+        /* Solar terms are ~15-day periods; show when the current one started
+         * so "小雪" on 11/29 is not read as "today is the minor-snow day". */
+        int start_month = month;
+        int start_day = day;
+        struct tm probe = local;
+        for (int back = 1; back <= 16; ++back) {
+            probe.tm_mday -= 1;
+            probe.tm_hour = 12;
+            probe.tm_min = 0;
+            probe.tm_sec = 0;
+            const time_t stamp = mktime(&probe);
+            if (stamp == (time_t)-1) break;
+            struct tm prev;
+            char prev_term[24];
+            if (localtime_r(&stamp, &prev) == NULL) break;
+            if (!lunar_solar_term_name(prev.tm_year + 1900, prev.tm_mon + 1,
+                                       prev.tm_mday, prev_term, sizeof(prev_term)) ||
+                strcmp(prev_term, term) != 0) {
+                break;
+            }
+            start_month = prev.tm_mon + 1;
+            start_day = prev.tm_mday;
+        }
+        (void)snprintf(work, sizeof(work), "%s %02d/%02d起", term, start_month, start_day);
+        copy_text(snap->term, sizeof(snap->term), work);
     } else {
-        copy_text(snap->term, sizeof(snap->term), "TERM --");
+        copy_text(snap->term, sizeof(snap->term), "节气 --");
     }
 
     int cd_year = 0, cd_month = 0, cd_day = 0;
     if (cfg->countdown_date[0] &&
         lunar_parse_date(cfg->countdown_date, &cd_year, &cd_month, &cd_day)) {
         const int days = lunar_days_until(cd_year, cd_month, cd_day);
+        const char *label = cfg->countdown_label;
         snap->has_countdown = true;
         snap->days = days;
-        if (days >= 0) {
-            (void)snprintf(work, sizeof(work), "DAYS LEFT %d", days);
+        if (days > 0) {
+            if (label[0]) {
+                (void)snprintf(work, sizeof(work), "距%s还有 %d 天", label, days);
+            } else {
+                (void)snprintf(work, sizeof(work), "还有 %d 天", days);
+            }
+        } else if (days == 0) {
+            if (label[0]) {
+                (void)snprintf(work, sizeof(work), "今天是%s", label);
+            } else {
+                copy_text(work, sizeof(work), "就是今天");
+            }
+        } else if (label[0]) {
+            (void)snprintf(work, sizeof(work), "%s已过 %d 天", label, -days);
         } else {
-            (void)snprintf(work, sizeof(work), "DAYS AGO %d", -days);
+            (void)snprintf(work, sizeof(work), "已过 %d 天", -days);
         }
         copy_text(snap->countdown, sizeof(snap->countdown), work);
-    } else {
-        copy_text(snap->countdown, sizeof(snap->countdown), "DAYS LEFT --");
     }
 }
 
@@ -415,7 +514,7 @@ static uint32_t hash_int(uint32_t hash, int value)
 static uint32_t snapshot_hash(const content_snapshot_t *snap)
 {
     uint32_t hash = 2166136261U;
-    hash = hash_str(hash, "content-v3");
+    hash = hash_str(hash, "content-v4");
     hash = hash_int(hash, snap->with_status ? 1 : 0);
     /* Coarse battery state only: one redraw per 10 % step, plus the exact
      * crossings of the 15 % (LOW) and 8 % (CHARGE ME) thresholds. */
@@ -424,19 +523,19 @@ static uint32_t snapshot_hash(const content_snapshot_t *snap)
     hash = hash_int(hash, snap->charge_me ? 1 : 0);
     hash = hash_str(hash, snap->iso);
     hash = hash_int(hash, snap->lunar_valid ? 1 : 0);
-    hash = hash_int(hash, snap->lunar_year);
-    hash = hash_int(hash, snap->lunar_month);
-    hash = hash_int(hash, snap->lunar_day);
-    hash = hash_int(hash, snap->lunar_leap ? 1 : 0);
+    hash = hash_str(hash, snap->lunar);
     hash = hash_str(hash, snap->term);
     hash = hash_int(hash, snap->has_countdown ? 1 : 0);
     hash = hash_int(hash, snap->days);
-    hash = hash_str(hash, snap->label);
+    hash = hash_str(hash, snap->countdown);
     hash = hash_str(hash, snap->note[0]);
     hash = hash_str(hash, snap->note[1]);
     hash = hash_str(hash, snap->weather);
     hash = hash_str(hash, snap->weather_detail);
     hash = hash_str(hash, snap->weather_forecast);
+    /* AP credentials appear and disappear with the radio; not a daily change,
+     * but the page must not keep stale credentials after STA comes up. */
+    hash = hash_str(hash, snap->ap);
     return hash;
 }
 
@@ -451,208 +550,190 @@ uint32_t content_page_fingerprint(bool with_status)
 
 /* ---- Layout and pixel fill ----------------------------------------------- */
 
-/* Drops trailing words until the text fits max_width at scale. The weather
- * forecast loses whole days ("FRI 21/10") instead of being cut mid-number. */
-static void fit_text(char *text, int max_width, int scale)
-{
-    size_t length = strlen(text);
-    while (length > 0 && text_width(text, scale) > max_width) {
-        size_t cut = length;
-        while (cut > 0 && text[cut - 1] != ' ') --cut;
-        if (cut > 1) {
-            text[cut - 1] = '\0';
-            length = cut - 1;
-        } else {
-            text[--length] = '\0';
-        }
-    }
-}
-
 static void layout(const content_snapshot_t *snap, int ui_w, int ui_h)
 {
     s_snap = *snap;
     memset(&s_layout, 0, sizeof(s_layout));
-    s_layout.ui_w = ui_w;
-    s_layout.ui_h = ui_h;
 
-    s_layout.date_y = ui_h * 5 / 100;
-    s_layout.date_w = text_width(s_snap.date, SCALE_DATE);
-    s_layout.date_x = centered_x(s_layout.date_w, ui_w);
+    page_layout_t *l = &s_layout;
+    l->ui_w = ui_w;
+    l->ui_h = ui_h;
+    const bool compact = ui_h < ui_w;
+    l->margin = compact ? 72 : ui_w * 15 / 100;
 
-    s_layout.clock_y = ui_h * 13 / 100;
-    s_layout.clock_w = text_width(s_snap.clock, SCALE_CLOCK);
-    s_layout.clock_x = centered_x(s_layout.clock_w, ui_w);
-
-    s_layout.lunar_y = ui_h * 24 / 100;
-    s_layout.lunar_w = text_width(s_snap.lunar, SCALE_SMALL);
-    s_layout.lunar_x = centered_x(s_layout.lunar_w, ui_w);
-
-    s_layout.term_y = ui_h * 30 / 100;
-    s_layout.term_w = text_width(s_snap.term, SCALE_SMALL);
-    s_layout.term_x = centered_x(s_layout.term_w, ui_w);
-
-    s_layout.box_x0 = 40;
-    s_layout.box_x1 = ui_w - 40;
-    s_layout.box_y0 = ui_h * 37 / 100;
-    s_layout.box_y1 = ui_h * 58 / 100;
-    const int box_h = s_layout.box_y1 - s_layout.box_y0;
-    const int inner_w = (s_layout.box_x1 - s_layout.box_x0) - 20;
-    s_layout.weather_split = s_snap.weather_detail[0] != '\0' ||
-                             s_snap.weather_forecast[0] != '\0';
-    s_layout.weather_w = text_width(s_snap.weather, SCALE_DATE);
-    s_layout.weather_x = centered_x(s_layout.weather_w, ui_w);
-    s_layout.detail_scale = SCALE_SMALL;
-    s_layout.forecast_scale = SCALE_NOTE;
-    if (!s_layout.weather_split) {
-        s_layout.weather_y = s_layout.box_y0 +
-            (box_h - FONT_H * SCALE_DATE) / 2;
-    } else {
-        /* Main line large on top, detail in the middle, forecast at the
-         * bottom. Every line is fitted inside the box before drawing. */
-        s_layout.detail_w = text_width(s_snap.weather_detail, s_layout.detail_scale);
-        if (s_layout.detail_w > inner_w) {
-            s_layout.detail_scale = SCALE_NOTE;
-            s_layout.detail_w = text_width(s_snap.weather_detail, s_layout.detail_scale);
-        }
-        if (s_layout.detail_w > inner_w) {
-            fit_text(s_snap.weather_detail, inner_w, s_layout.detail_scale);
-            s_layout.detail_w = text_width(s_snap.weather_detail, s_layout.detail_scale);
-        }
-        s_layout.detail_x = centered_x(s_layout.detail_w, ui_w);
-
-        s_layout.forecast_w = text_width(s_snap.weather_forecast, s_layout.forecast_scale);
-        if (s_layout.forecast_w > inner_w) {
-            fit_text(s_snap.weather_forecast, inner_w, s_layout.forecast_scale);
-            s_layout.forecast_w = text_width(s_snap.weather_forecast, s_layout.forecast_scale);
-        }
-        s_layout.forecast_x = centered_x(s_layout.forecast_w, ui_w);
-
-        const int main_h = FONT_H * SCALE_DATE;
-        const int detail_h = FONT_H * s_layout.detail_scale;
-        const int forecast_h = FONT_H * s_layout.forecast_scale;
-        int gap = (box_h - (main_h + detail_h + forecast_h)) / 4;
-        if (gap < 4) gap = 4;
-        s_layout.weather_y = s_layout.box_y0 + gap;
-        s_layout.detail_y = s_layout.weather_y + main_h + gap;
-        s_layout.forecast_y = s_layout.detail_y + detail_h + gap;
-    }
-
-    s_layout.count_y = ui_h * 63 / 100;
-    s_layout.count_w = text_width(s_snap.countdown, SCALE_COUNT);
-    s_layout.count_x = centered_x(s_layout.count_w, ui_w);
-
-    s_layout.label_y = ui_h * 70 / 100;
-    s_layout.label_w = text_width(s_snap.label, SCALE_SMALL);
-    s_layout.label_x = centered_x(s_layout.label_w, ui_w);
-
-    s_layout.note_x = 40;
-    s_layout.note0_y = ui_h * 78 / 100;
-    s_layout.note1_y = ui_h * 84 / 100;
+    run_build(&l->date, s_snap.date);
+    run_build(&l->weekday, s_snap.weekday);
+    run_build(&l->year, s_snap.year);
+    run_build(&l->lunar, s_snap.lunar);
+    run_build(&l->sep, " · ");
+    run_build(&l->term, s_snap.term);
+    run_build(&l->weather, s_snap.weather);
+    run_build(&l->detail, s_snap.weather_detail);
+    run_build(&l->forecast, s_snap.weather_forecast);
+    run_build(&l->updated, s_snap.clock);
+    run_build(&l->count, s_snap.countdown);
     for (int i = 0; i < CONTENT_NOTE_LINES; ++i) {
-        s_layout.note_w[i] = text_width(s_snap.note[i], SCALE_NOTE);
+        run_build(&l->note[i], s_snap.note[i]);
+    }
+    run_build(&l->charge, "请充电");
+
+    /* Header: big numeric date on the left, weekday and year on the right. */
+    l->date_y = compact ? 24 : 50;
+    l->date_x = l->margin;
+    l->weekday_y = compact ? 30 : 60;
+    l->weekday_x = ui_w - l->margin - l->weekday.width * SCALE_LUNAR;
+    l->year_y = compact ? 70 : 112;
+    l->year_x = ui_w - l->margin - l->year.width * SCALE_BODY;
+
+    /* Lunar date and solar term share one centred line. run_build() trims the
+     * separator's trailing space, so one cell of right-hand gap is added by
+     * hand. */
+    l->lunar_y = compact ? 96 : 150;
+    const int lunar_w = l->lunar.width + l->sep.width + 8 + l->term.width;
+    l->lunar_x = (ui_w - lunar_w * SCALE_LUNAR) / 2;
+    if (l->lunar_x < 0) l->lunar_x = 0;
+    l->sep_x = l->lunar_x + l->lunar.width * SCALE_LUNAR;
+    l->term_x = l->sep_x + (l->sep.width + 8) * SCALE_LUNAR;
+
+    l->div_y = compact ? 140 : 208;
+    l->rule_y = compact ? 424 : 610;
+
+    /* Weather card. */
+    l->box_x0 = ui_w / 2 - 208;
+    l->box_x1 = ui_w / 2 + 208;
+    l->box_y0 = compact ? 152 : 228;
+    l->box_y1 = l->box_y0 + (compact ? 160 : 220);
+    const int inner = (l->box_x1 - l->box_x0) - 24;
+
+    run_fit(&l->detail, inner);
+    run_fit(&l->forecast, inner);
+    l->weather_x = center_x(&l->weather, SCALE_HERO, ui_w);
+    l->weather_y = l->box_y0 + (compact ? 6 : 24);
+    l->detail_x = center_x(&l->detail, SCALE_BODY, ui_w);
+    l->detail_y = l->box_y0 + (compact ? 62 : 94);
+    l->forecast_x = center_x(&l->forecast, SCALE_BODY, ui_w);
+    l->forecast_y = l->box_y0 + (compact ? 88 : 122);
+    l->updated_x = center_x(&l->updated, SCALE_BODY, ui_w);
+    l->updated_y = l->box_y0 + (compact ? 130 : 176);
+
+    /* Countdown, notes, status. */
+    run_fit(&l->count, ui_w - 2 * l->margin);
+    l->count_y = compact ? 320 : 486;
+    l->count_x = center_x(&l->count, SCALE_LUNAR, ui_w);
+
+    l->note_x = l->margin;
+    l->note_y[0] = compact ? 360 : 538;
+    l->note_y[1] = compact ? 384 : 566;
+    for (int i = 0; i < CONTENT_NOTE_LINES; ++i) {
+        run_fit(&l->note[i], ui_w - 2 * l->margin);
     }
 
-    /* Status strip: battery, USB, address (awake only) and next wake. */
-    char status[64];
+    char status[96];
     char work[32];
     const int soc = s_snap.soc;
     if (soc >= 0) {
-        (void)snprintf(work, sizeof(work), "BATT %d%%", soc);
+        (void)snprintf(work, sizeof(work), "电量 %d%%", soc);
     } else {
-        copy_text(work, sizeof(work), "BATT --");
+        copy_text(work, sizeof(work), "电量 --");
     }
     copy_text(status, sizeof(status), work);
-    if (s_snap.low) {
-        strlcat(status, " LOW", sizeof(status));
-    }
     if (axp2101_is_usb_connected()) {
-        strlcat(status, " USB", sizeof(status));
+        strlcat(status, " · USB", sizeof(status));
     }
     if (s_snap.with_status) {
         char ip[16];
         wifi_mgr_get_ip(ip, sizeof(ip));
         if (ip[0]) {
-            strlcat(status, " ", sizeof(status));
+            strlcat(status, " · ", sizeof(status));
             strlcat(status, ip, sizeof(status));
         }
     }
     const power_mgr_config_t policy = power_mgr_config();
     if (policy.interval_min > 0) {
-        (void)snprintf(work, sizeof(work), " NEXT %uM", (unsigned)policy.interval_min);
+        (void)snprintf(work, sizeof(work), " · %u 分钟后唤醒", (unsigned)policy.interval_min);
         strlcat(status, work, sizeof(status));
     }
-    copy_text(s_snap.status, sizeof(s_snap.status), status);
-    s_layout.status_y = ui_h * 92 / 100;
-    s_layout.status_w = text_width(s_snap.status, SCALE_STATUS);
-    s_layout.status_x = centered_x(s_layout.status_w, ui_w);
+    run_build(&l->status, status);
+    run_fit(&l->status, ui_w - 2 * l->margin);
+    l->status_y = compact ? 412 : 636;
+    l->status_x = center_x(&l->status, SCALE_BODY, ui_w);
 
-    /* Critical battery: one red line under the status strip. */
-    s_layout.charge_w = 0;
-    if (s_snap.charge_me) {
-        s_layout.charge_w = text_width("CHARGE ME", SCALE_SMALL);
-        s_layout.charge_x = centered_x(s_layout.charge_w, ui_w);
-        s_layout.charge_y = ui_h * 96 / 100;
-    }
+    /* AP credentials: one small line under the status strip, empty when STA
+     * is connected (or the radio is off). */
+    run_build(&l->ap, s_snap.ap);
+    run_fit(&l->ap, ui_w - 2 * l->margin);
+    l->ap_y = compact ? 432 : 660;
+    l->ap_x = center_x(&l->ap, SCALE_BODY, ui_w);
+
+    l->charge_y = compact ? 452 : 684;
+    l->charge_x = center_x(&l->charge, SCALE_BODY, ui_w);
 }
 
 static uint8_t page_pixel(int x, int y)
 {
     const page_layout_t *l = &s_layout;
+    const int right = l->ui_w - l->margin;
+
+    if (y == l->div_y && x >= l->margin && x < right) {
+        return SCREEN_COLOR_RED;
+    }
+    if (y == l->rule_y && x >= l->margin && x < right) {
+        return SCREEN_COLOR_BLACK;
+    }
     if (x >= l->box_x0 && x < l->box_x1 && y >= l->box_y0 && y < l->box_y1 &&
         (x < l->box_x0 + 3 || x >= l->box_x1 - 3 ||
          y < l->box_y0 + 3 || y >= l->box_y1 - 3)) {
         return SCREEN_COLOR_RED;
     }
-    if (glyph_at(s_snap.date, l->date_w, l->date_x, l->date_y, SCALE_DATE, x, y)) {
+
+    if (glyph_at(&l->date, l->date_x, l->date_y, SCALE_DATE, x, y)) {
         return SCREEN_COLOR_BLACK;
     }
-    if (glyph_at(s_snap.clock, l->clock_w, l->clock_x, l->clock_y, SCALE_CLOCK, x, y)) {
+    if (glyph_at(&l->weekday, l->weekday_x, l->weekday_y, SCALE_LUNAR, x, y)) {
+        return SCREEN_COLOR_BLACK;
+    }
+    if (glyph_at(&l->year, l->year_x, l->year_y, SCALE_BODY, x, y)) {
+        return SCREEN_COLOR_BLACK;
+    }
+    if (glyph_at(&l->lunar, l->lunar_x, l->lunar_y, SCALE_LUNAR, x, y)) {
+        return SCREEN_COLOR_BLACK;
+    }
+    if (glyph_at(&l->sep, l->sep_x, l->lunar_y, SCALE_LUNAR, x, y)) {
+        return SCREEN_COLOR_BLACK;
+    }
+    if (glyph_at(&l->term, l->term_x, l->lunar_y, SCALE_LUNAR, x, y)) {
         return SCREEN_COLOR_RED;
     }
-    if (glyph_at(s_snap.lunar, l->lunar_w, l->lunar_x, l->lunar_y, SCALE_SMALL, x, y)) {
+    if (glyph_at(&l->weather, l->weather_x, l->weather_y, SCALE_HERO, x, y)) {
         return SCREEN_COLOR_BLACK;
     }
-    if (glyph_at(s_snap.term, l->term_w, l->term_x, l->term_y, SCALE_SMALL, x, y)) {
-        return SCREEN_COLOR_RED;
-    }
-    if (glyph_at(s_snap.weather, l->weather_w, l->weather_x, l->weather_y,
-                 SCALE_DATE, x, y)) {
+    if (glyph_at(&l->detail, l->detail_x, l->detail_y, SCALE_BODY, x, y)) {
         return SCREEN_COLOR_BLACK;
     }
-    if (l->weather_split &&
-        glyph_at(s_snap.weather_detail, l->detail_w, l->detail_x, l->detail_y,
-                 l->detail_scale, x, y)) {
+    if (glyph_at(&l->forecast, l->forecast_x, l->forecast_y, SCALE_BODY, x, y)) {
         return SCREEN_COLOR_BLACK;
     }
-    if (l->weather_split &&
-        glyph_at(s_snap.weather_forecast, l->forecast_w, l->forecast_x,
-                 l->forecast_y, l->forecast_scale, x, y)) {
+    if (glyph_at(&l->updated, l->updated_x, l->updated_y, SCALE_BODY, x, y)) {
         return SCREEN_COLOR_BLACK;
     }
-    if (glyph_at(s_snap.countdown, l->count_w, l->count_x, l->count_y,
-                 SCALE_COUNT, x, y)) {
-        return SCREEN_COLOR_BLACK;
-    }
-    if (s_snap.has_label &&
-        glyph_at(s_snap.label, l->label_w, l->label_x, l->label_y, SCALE_SMALL, x, y)) {
+    if (glyph_at(&l->count, l->count_x, l->count_y, SCALE_LUNAR, x, y)) {
         return SCREEN_COLOR_BLACK;
     }
     for (int i = 0; i < CONTENT_NOTE_LINES; ++i) {
         if (!s_snap.has_note[i]) continue;
-        const int y0 = i == 0 ? l->note0_y : l->note1_y;
-        if (glyph_at(s_snap.note[i], l->note_w[i], l->note_x, y0,
-                     SCALE_NOTE, x, y)) {
+        if (glyph_at(&l->note[i], l->note_x, l->note_y[i], SCALE_BODY, x, y)) {
             return SCREEN_COLOR_BLACK;
         }
     }
-    if (glyph_at(s_snap.status, l->status_w, l->status_x, l->status_y,
-                 SCALE_STATUS, x, y)) {
-        /* A low pack paints the whole status strip red, including the LOW tag. */
+    if (glyph_at(&l->status, l->status_x, l->status_y, SCALE_BODY, x, y)) {
+        /* A low pack paints the whole status strip red. */
         return s_snap.low ? SCREEN_COLOR_RED : SCREEN_COLOR_BLACK;
     }
-    if (l->charge_w > 0 &&
-        glyph_at("CHARGE ME", l->charge_w, l->charge_x, l->charge_y,
-                 SCALE_SMALL, x, y)) {
+    if (glyph_at(&l->ap, l->ap_x, l->ap_y, SCALE_BODY, x, y)) {
+        return SCREEN_COLOR_BLACK;
+    }
+    if (s_snap.charge_me &&
+        glyph_at(&l->charge, l->charge_x, l->charge_y, SCALE_BODY, x, y)) {
         return SCREEN_COLOR_RED;
     }
     return SCREEN_COLOR_WHITE;
@@ -751,10 +832,6 @@ bool content_page_show(bool with_status)
 {
     content_config_t cfg;
     (void)content_config_get(&cfg);
-    if (!cfg.enabled) {
-        __atomic_store_n(&s_refreshed, false, __ATOMIC_RELAXED);
-        return false;
-    }
     content_snapshot_t snap;
     snapshot_build(&cfg, with_status, &snap);
     const uint32_t fingerprint = snapshot_hash(&snap);
@@ -798,7 +875,6 @@ bool content_page_needs_redraw(bool with_status)
 {
     content_config_t cfg;
     (void)content_config_get(&cfg);
-    if (!cfg.enabled) return false;
     content_snapshot_t snap;
     snapshot_build(&cfg, with_status, &snap);
     uint32_t stored = 0;

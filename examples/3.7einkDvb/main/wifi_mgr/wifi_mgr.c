@@ -627,4 +627,10 @@ esp_err_t wifi_mgr_clear_creds(void)
 void wifi_mgr_set_ready_cb(wifi_mgr_ready_cb_t cb)
 {
     s_ready_cb = cb;
+    /* A fast STA connect can finish before main registers the callback; deliver
+     * the event once here instead of dropping it (this is what kept the boot
+     * clock sync from ever starting). */
+    if (cb && s_sta_up) {
+        cb();
+    }
 }

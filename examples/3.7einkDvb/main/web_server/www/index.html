@@ -759,22 +759,21 @@
 
       <div class="field" style="margin-top:18px">信息页</div>
       <label>便签第一行
-        <input type="text" maxlength="32" v-model="contentNote0" :disabled="contentBusy || !contentReady" placeholder="英文/数字，最多 32 字符" />
+        <input type="text" maxlength="21" v-model="contentNote0" :disabled="contentBusy || !contentReady" placeholder="中文/英文，最多 21 个字" />
       </label>
       <label>便签第二行
-        <input type="text" maxlength="32" v-model="contentNote1" :disabled="contentBusy || !contentReady" placeholder="可留空" />
+        <input type="text" maxlength="21" v-model="contentNote1" :disabled="contentBusy || !contentReady" placeholder="可留空" />
       </label>
       <label>倒计时日期
         <input type="date" v-model="contentDate" :disabled="contentBusy || !contentReady" />
       </label>
       <label>倒计时标签
-        <input type="text" maxlength="16" v-model="contentLabel" :disabled="contentBusy || !contentReady" placeholder="例如 TRIP" />
+        <input type="text" maxlength="5" v-model="contentLabel" :disabled="contentBusy || !contentReady" placeholder="例如 春节" />
       </label>
-      <label><input type="checkbox" v-model="contentEnabled" :disabled="contentBusy || !contentReady" /> 待机时显示信息页</label>
       <button class="push" type="button" :disabled="contentBusy || !contentReady" @click="saveContent()">保存信息页设置</button>
       <button class="push" type="button" :disabled="contentBusy || !contentReady" @click="refreshContentPage">立即刷新信息页（约 23 秒）</button>
       <p class="hint">{{ contentDetail }}</p>
-      <p class="hint">醒着和待机都优先显示信息页：日期、最近刷新时间、农历与节气、倒计时和便签，醒着时状态行带 IP；BOOT 键仍切换到图片。定时唤醒只在内容（跨日、便签、倒计时、天气）变化时整屏刷新一次。</p>
+      <p class="hint">开机显示信息页；左上角按键短按切换到图片、再按换下一张，长按 800 ms 回到信息页。待机保留最后显示的页面，60 分钟定时唤醒不换页：信息页只在内容（跨日、便签、倒计时、天气）变化时刷新，图片在屏上时完全不碰屏。</p>
       <p class="status" :class="contentStatusClass" role="status" aria-live="polite">{{ contentStatus }}</p>
 
       <div class="field" style="margin-top:18px">天气（Open-Meteo）</div>
@@ -1364,7 +1363,6 @@
           imuInFlight = false;
         };
         /* 待机信息页：配置与手动刷新，接口见 /api/content。 */
-        const contentEnabled = ref(true);
         const contentNote0 = ref('');
         const contentNote1 = ref('');
         const contentDate = ref('');
@@ -1376,7 +1374,6 @@
         const contentDetail = ref('正在读取信息页配置');
         const applyContentInfo = (info, saved = false) => {
           if (saved || !contentReady.value) {
-            contentEnabled.value = !!info.enabled;
             contentNote0.value = (info.note && info.note[0]) || '';
             contentNote1.value = (info.note && info.note[1]) || '';
             contentDate.value = info.countdown_date || '';
@@ -1402,12 +1399,15 @@
           }
           contentInFlight = false;
         };
-        const contentTextOk = (v, max) =>
-          v.length <= max && /^[\x20-\x7e]*$/.test(v) && !/[\\"]/.test(v);
+        /* The device limits are UTF-8 bytes: 63 for a note (21 Chinese
+         * characters) and 15 for the countdown label (5 characters). */
+        const utf8Bytes = (v) => new TextEncoder().encode(v).length;
+        const contentTextOk = (v, maxBytes) =>
+          utf8Bytes(v) <= maxBytes && !/[\x00-\x1f\x7f"\\]/.test(v);
         const validateContentForm = () => {
-          if (!contentTextOk(contentNote0.value, 32) || !contentTextOk(contentNote1.value, 32) ||
-              !contentTextOk(contentLabel.value, 16)) {
-            contentStatus.value = '只支持英文、数字和常见符号；便签最多 32 字符，标签最多 16 字符';
+          if (!contentTextOk(contentNote0.value, 63) || !contentTextOk(contentNote1.value, 63) ||
+              !contentTextOk(contentLabel.value, 15)) {
+            contentStatus.value = '便签最多 21 个汉字（英文 63 字符），标签最多 5 个汉字（英文 15 字符）';
             contentStatusClass.value = 'err';
             return false;
           }
@@ -1427,7 +1427,6 @@
           return true;
         };
         const contentBody = () => ({
-          enabled: contentEnabled.value,
           note: [contentNote0.value, contentNote1.value],
           countdown_date: contentDate.value,
           countdown_label: contentLabel.value,
@@ -1452,7 +1451,7 @@
             contentStatus.value = '信息页设置已保存';
             contentStatusClass.value = 'ok';
           } catch (e) {
-            contentStatus.value = '保存失败，请重试';
+            contentStatus.value = '保存失败：' + (e.message || e);
             contentStatusClass.value = 'err';
           }
           contentBusy.value = false;
@@ -2567,7 +2566,7 @@
           authNeeded, authInput, adoptToken,
           chargeCapacity, chargeDirty, chargeReady, chargeDetail, gaugeDetail, chargePower, chargeBusy, chargeStatus, chargeStatusClass, chargeLevels,
           powerMode, powerInterval, powerDirty, powerReady, powerBusy, powerStatus, powerStatusClass, powerDetail, imuDetail,
-          contentEnabled, contentNote0, contentNote1, contentDate, contentLabel,
+          contentNote0, contentNote1, contentDate, contentLabel,
           contentReady, contentBusy, contentStatus, contentStatusClass, contentDetail,
           weatherLat, weatherLon, weatherLabel, weatherEnabled, weatherReady, weatherBusy,
           weatherStatus, weatherStatusClass, weatherDetail, saveWeather, fetchWeatherNow, refreshWeather,

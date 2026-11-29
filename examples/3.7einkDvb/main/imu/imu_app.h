@@ -37,4 +37,11 @@ bool imu_app_wake_supported(void);
 bool imu_app_prepare_wake(void);
 void imu_app_clear_wake(void);
 
+/* Motion wake gate: samples for about a second and confirms only when the
+ * device settles face-up, quiet, and was not shaken. app_main() uses this to
+ * decide whether a GPIO4 wake becomes an interactive session; false means it
+ * returns to deep sleep without starting WiFi, the web server or the panel.
+ * True when the sensor cannot answer, so a missing IMU never parks the wake. */
+bool imu_app_pickup_confirmed(void);
+
 #endif /* IMU_APP_H */

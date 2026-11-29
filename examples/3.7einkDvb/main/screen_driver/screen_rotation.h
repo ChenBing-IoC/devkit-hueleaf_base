@@ -46,6 +46,13 @@ void screen_rotation_note_notice(void);
  * after a successful refresh. The callback runs with the rotation lock held. */
 typedef bool (*screen_content_redraw_cb_t)(bool with_status);
 void screen_rotation_set_content_redraw(screen_content_redraw_cb_t cb);
+
+/* A long press asks the application to bring the standby page back; main may
+ * fetch stale weather before drawing. Called with the rotation lock held, so
+ * the callback must only signal a task. Falls back to the content redraw
+ * callback when unset. */
+typedef void (*screen_page_request_cb_t)(void);
+void screen_rotation_set_page_request(screen_page_request_cb_t cb);
 void screen_rotation_note_content(void);
 bool screen_rotation_has_images(void);
 unsigned screen_rotation_image_count(void);
@@ -64,15 +71,37 @@ const char *screen_rotation_overlay(void);
 /* Replay the current picture with the configured strip. Does nothing when the
  * same picture and text are already on the glass. Caller holds the lock. */
 esp_err_t screen_rotation_show_image(void);
+/* Replay the current slot without advancing the cycle; overlay=false drops the
+ * awake strip (idle entry). Keeps the viewer's picture, unlike show_next().
+ * Caller holds the lock. */
+esp_err_t screen_rotation_show_current(bool overlay);
+/* Side-button/gesture action: the first press returns to the picture left on
+ * the glass, later presses advance the cycle. Sets the awake strip first.
+ * Caller holds the lock. */
+esp_err_t screen_rotation_show_picture(void);
+/* Fills "STA 1.2.3.4" / "AP 192.168.4.1" from the live network state; main
+ * registers it so this module does not need to know about Wi-Fi. */
+typedef void (*screen_strip_cb_t)(char *dst, size_t size);
+void screen_rotation_set_strip_cb(screen_strip_cb_t cb);
 /* Bring the next cached picture in slot order to the glass. overlay=true
  * keeps the awake address strip (side button); false is the idle entry that
  * clears it. Nothing is redrawn when the result is already on the glass.
  * Caller holds the lock. */
 esp_err_t screen_rotation_show_next(bool overlay);
+
+/* Which page the glass shows. Lives in RTC memory, so a deep-sleep wake knows
+ * what it left on the panel without a flash write; a cold boot reads CONTENT. */
+typedef enum {
+    SCREEN_PAGE_CONTENT = 0,
+    SCREEN_PAGE_PICTURE = 1,
+} screen_page_t;
+screen_page_t screen_rotation_last_page(void);
 bool screen_rotation_hidden(void);
 /* True while the panel shows an uploaded picture rather than a firmware page
  * or a blank fill. */
 bool screen_rotation_shows_image(void);
+/* True while the standby information page owns the glass. */
+bool screen_rotation_shows_content(void);
 esp_err_t screen_rotation_toggle_blank(void);
 
 #endif

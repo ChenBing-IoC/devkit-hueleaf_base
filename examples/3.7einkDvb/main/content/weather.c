@@ -2,6 +2,8 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/time.h>
 #include <time.h>
 
 #include "cJSON.h"
@@ -12,7 +14,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "lwip/netdb.h"
+#include "lwip/sockets.h"
 #include "nvs.h"
+#include "pcf8563.h"
 
 static const char *TAG = "weather";
 
@@ -35,6 +40,7 @@ static const char *TAG = "weather";
 
 #define WEATHER_CACHE_VERSION 1
 #define WEATHER_BODY_BYTES    4096
+#define WEATHER_FETCH_ATTEMPTS 2
 #define WEATHER_TASK_STACK    8192
 #define WEATHER_URL_BYTES     384
 #define WEATHER_DEFAULT_LAT_E4 399042   /* 39.9042, Beijing */
@@ -409,11 +415,77 @@ typedef struct {
     size_t used;
     size_t capacity;
     bool overflow;
+    bool tcp_connected;   /* stage marker: connect succeeds, TLS may still fail */
 } http_sink_t;
+
+/* UTC days since 1970-01-01 (Howard Hinnant); the RTC code uses the same. */
+static int64_t days_from_civil(int year, unsigned month, unsigned day)
+{
+    year -= month <= 2;
+    const int era = (year >= 0 ? year : year - 399) / 400;
+    const unsigned yoe = (unsigned)(year - era * 400);
+    const unsigned doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (int64_t)era * 146097 + (int64_t)doe - 719468;
+}
+
+/* "Sat, 29 Nov 2026 09:50:00 GMT" -> epoch. The certificate is verified, so
+ * the header is a trustworthy UTC source when UDP 123 is blocked. */
+static bool parse_http_date(const char *text, time_t *out)
+{
+    static const char *const months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    char mon[4] = {0};
+    int day = 0, year = 0, hour = 0, min = 0, sec = 0;
+    if (!text || sscanf(text, "%*3s, %d %3s %d %d:%d:%d",
+                        &day, mon, &year, &hour, &min, &sec) != 6) {
+        return false;
+    }
+    const char *found = strstr(months, mon);
+    if (!found || year < 2024 || year > 2100 || day < 1 || day > 31 ||
+        hour > 23 || min > 59 || sec > 60) {
+        return false;
+    }
+    const int month = (int)((found - months) / 3 + 1);
+    *out = (time_t)(days_from_civil(year, (unsigned)month, (unsigned)day) * 86400 +
+                    hour * 3600 + min * 60 + sec);
+    return true;
+}
+
+/* Keep the clock honest from any successful HTTPS response. Skipped when it
+ * agrees with the current time, so a normal SNTP-synced boot writes nothing. */
+static void apply_http_date(const char *text)
+{
+    time_t server = 0;
+    if (!parse_http_date(text, &server) || server <= 0) return;
+    const time_t now = time(NULL);
+    const int64_t diff = (int64_t)server - (int64_t)now;
+    if (now > 0 && diff <= 2 && diff >= -2) return;
+
+    struct timeval tv = { .tv_sec = server, .tv_usec = 0 };
+    if (settimeofday(&tv, NULL) != 0) {
+        ESP_LOGW(TAG, "settimeofday failed");
+        return;
+    }
+    const esp_err_t save = pcf8563_save_system_time();
+    ESP_LOGI(TAG, "clock from HTTP Date %lld (was %lld), RTC write %s",
+             (long long)server, (long long)now, esp_err_to_name(save));
+}
 
 static esp_err_t http_sink_event(esp_http_client_event_t *event)
 {
     http_sink_t *sink = event->user_data;
+    if (sink && event->event_id == HTTP_EVENT_ON_CONNECTED) {
+        sink->tcp_connected = true;
+        ESP_LOGI(TAG, "tcp connected");
+        return ESP_OK;
+    }
+    if (event->event_id == HTTP_EVENT_ON_HEADER) {
+        if (event->header_key && event->header_value &&
+            strcasecmp(event->header_key, "Date") == 0) {
+            apply_http_date(event->header_value);
+        }
+        return ESP_OK;
+    }
     if (event->event_id != HTTP_EVENT_ON_DATA || sink == NULL ||
         event->data == NULL || event->data_len <= 0) {
         return ESP_OK;
@@ -455,45 +527,108 @@ static void build_url(const weather_config_t *cfg, char *dst, size_t size)
 typedef struct {
     weather_config_t cfg;
     uint32_t timeout_ms;
+    uint8_t attempts;
     SemaphoreHandle_t done;
     esp_err_t result;
 } fetch_job_t;
+
+static void url_host(const char *url, char *dst, size_t size)
+{
+    const char *p = strstr(url, "://");
+    p = p ? p + 3 : url;
+    size_t length = strcspn(p, "/:");
+    if (length >= size) length = size - 1;
+    memcpy(dst, p, length);
+    dst[length] = '\0';
+}
+
+/* One line per address: when the request times out this tells whether the
+ * device resolved the same host as the phone (DNS) or got an unreachable
+ * address (route / filtering). */
+static void log_resolution(const char *host)
+{
+    struct addrinfo hints = {0};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    const int err = getaddrinfo(host, "443", &hints, &res);
+    if (err != 0 || res == NULL) {
+        ESP_LOGW(TAG, "dns %s failed err=%d", host, err);
+        if (res) freeaddrinfo(res);
+        return;
+    }
+    for (const struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        char text[48] = "?";
+        if (ai->ai_family == AF_INET) {
+            const struct sockaddr_in *v4 = (const struct sockaddr_in *)ai->ai_addr;
+            (void)inet_ntop(AF_INET, &v4->sin_addr, text, sizeof(text));
+        } else if (ai->ai_family == AF_INET6) {
+            const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)ai->ai_addr;
+            (void)inet_ntop(AF_INET6, &v6->sin6_addr, text, sizeof(text));
+        }
+        ESP_LOGI(TAG, "dns %s -> %s (family %d)", host, text, ai->ai_family);
+    }
+    freeaddrinfo(res);
+}
 
 static esp_err_t fetch_once(const fetch_job_t *job)
 {
     char url[WEATHER_URL_BYTES];
     build_url(&job->cfg, url, sizeof(url));
+    char host[64];
+    url_host(url, host, sizeof(host));
+    ESP_LOGI(TAG, "fetch lat=%d lon=%d timeout=%u clock=%lld",
+             (int)job->cfg.lat_e4, (int)job->cfg.lon_e4, (unsigned)job->timeout_ms,
+             (long long)time(NULL));
+    log_resolution(host);
 
     char *body = malloc(WEATHER_BODY_BYTES);
     if (body == NULL) return set_error("no memory");
-    body[0] = '\0';
-    http_sink_t sink = {
+    const http_sink_t blank_sink = {
         .body = body,
         .used = 0,
         .capacity = WEATHER_BODY_BYTES,
         .overflow = false,
+        .tcp_connected = false,
     };
-    const esp_http_client_config_t config = {
-        .url = url,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .event_handler = http_sink_event,
-        .user_data = &sink,
-        .timeout_ms = (int)job->timeout_ms,
-        .disable_auto_redirect = false,
-        .max_redirection_count = 3,
-        .keep_alive_enable = false,
-    };
-    esp_http_client_handle_t client = esp_http_client_init(&config);
-    if (client == NULL) {
-        free(body);
-        return set_error("no memory");
+    http_sink_t sink = blank_sink;
+    esp_err_t perform_err = ESP_FAIL;
+    int status = 0;
+
+    /* One retry on transport failures doubles the chance on a flaky route;
+     * HTTP errors and an over-long body are not retried. Callers that must
+     * return quickly (button-triggered page switch) pass attempts = 1. */
+    const int attempts = job->attempts > 0 ? job->attempts : 1;
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        sink = blank_sink;
+        body[0] = '\0';
+        const esp_http_client_config_t config = {
+            .url = url,
+            .crt_bundle_attach = esp_crt_bundle_attach,
+            .event_handler = http_sink_event,
+            .user_data = &sink,
+            .timeout_ms = (int)job->timeout_ms,
+            .disable_auto_redirect = false,
+            .max_redirection_count = 3,
+            .keep_alive_enable = false,
+        };
+        esp_http_client_handle_t client = esp_http_client_init(&config);
+        if (client == NULL) {
+            free(body);
+            return set_error("no memory");
+        }
+        perform_err = esp_http_client_perform(client);
+        status = esp_http_client_get_status_code(client);
+        esp_http_client_cleanup(client);
+        if (perform_err == ESP_OK) break;
+        ESP_LOGW(TAG, "perform %s status=%d tcp=%d attempt=%d/%d",
+                 esp_err_to_name(perform_err), status, (int)sink.tcp_connected,
+                 attempt + 1, attempts);
+        if (sink.overflow) break;
+        if (attempt + 1 < attempts) vTaskDelay(pdMS_TO_TICKS(800));
     }
-    const esp_err_t perform_err = esp_http_client_perform(client);
-    const int status = esp_http_client_get_status_code(client);
-    esp_http_client_cleanup(client);
 
     if (perform_err != ESP_OK) {
-        ESP_LOGW(TAG, "perform %s status=%d", esp_err_to_name(perform_err), status);
         free(body);
         return set_error(sink.overflow ? "body too big" : "net error");
     }
@@ -528,18 +663,20 @@ static void fetch_task(void *argument)
     vTaskDelete(NULL);
 }
 
-esp_err_t weather_fetch(uint32_t timeout_ms)
+static esp_err_t weather_fetch_impl(uint32_t timeout_ms, uint8_t attempts)
 {
     (void)weather_init();
     weather_config_t cfg;
     weather_config_get(&cfg);
     if (!cfg.enabled) return ESP_ERR_INVALID_STATE;
     if (timeout_ms == 0) timeout_ms = WEATHER_FETCH_TIMEOUT_MS;
+    if (attempts == 0) attempts = 1;
 
     fetch_job_t *job = calloc(1, sizeof(*job));
     if (job == NULL) return ESP_ERR_NO_MEM;
     job->cfg = cfg;
     job->timeout_ms = timeout_ms;
+    job->attempts = attempts;
     job->done = xSemaphoreCreateBinary();
     if (job->done == NULL) {
         free(job);
@@ -553,12 +690,14 @@ esp_err_t weather_fetch(uint32_t timeout_ms)
         return set_error("no memory");
     }
 
-    const TickType_t wait = pdMS_TO_TICKS(timeout_ms + 500);
+    /* Leave room for the per-attempt connect overhead and the retry delay. */
+    const uint32_t budget_ms = timeout_ms * attempts + 3000;
+    const TickType_t wait = pdMS_TO_TICKS(budget_ms);
     if (xSemaphoreTake(job->done, wait) != pdTRUE) {
-        /* The client is configured with the same budget, so this only happens
-         * when the network stack itself is wedged. The worker still owns job;
-         * leave it allocated instead of freeing memory it may write to. */
-        ESP_LOGW(TAG, "fetch overran %u ms", (unsigned)timeout_ms);
+        /* Every attempt and the retry delay fit this budget, so this only
+         * happens when the network stack itself is wedged. The worker still
+         * owns job; leave it allocated instead of freeing memory it writes. */
+        ESP_LOGW(TAG, "fetch overran %u ms", (unsigned)budget_ms);
         return ESP_ERR_TIMEOUT;
     }
     const esp_err_t result = job->result;
@@ -567,25 +706,57 @@ esp_err_t weather_fetch(uint32_t timeout_ms)
     return result;
 }
 
+esp_err_t weather_fetch(uint32_t timeout_ms)
+{
+    return weather_fetch_impl(timeout_ms, WEATHER_FETCH_ATTEMPTS);
+}
+
+esp_err_t weather_fetch_once(uint32_t timeout_ms)
+{
+    return weather_fetch_impl(timeout_ms, 1);
+}
+
 /* ---- Formatting for content_page ----------------------------------------- */
 
 const char *weather_code_text(int code)
 {
     switch (code) {
-    case 0: return "CLEAR";
-    case 1: return "PARTLY";
-    case 2: return "CLOUDY";
-    case 3: return "OVERCAST";
-    case 45: case 48: return "FOG";
-    case 51: case 53: case 55: case 56: case 57: return "DRIZZLE";
-    case 61: case 63: case 65: return "RAIN";
-    case 66: case 67: return "SLEET";
-    case 71: case 73: case 75: case 77: return "SNOW";
-    case 80: case 81: case 82: return "SHOWERS";
-    case 85: case 86: return "SNOW";
-    case 95: case 96: case 99: return "STORM";
-    default: return "N/A";
+    case 0: return "晴";
+    case 1: return "多云";
+    case 2: return "阴";
+    case 3: return "阴";
+    case 45: case 48: return "雾";
+    case 51: case 53: case 55: return "毛毛雨";
+    case 56: case 57: return "冻雨";
+    case 61: return "小雨";
+    case 63: return "中雨";
+    case 65: return "大雨";
+    case 66: case 67: return "冻雨";
+    case 71: return "小雪";
+    case 73: return "中雪";
+    case 75: case 77: return "大雪";
+    case 80: case 81: return "阵雨";
+    case 82: return "强阵雨";
+    case 85: case 86: return "阵雪";
+    case 95: return "雷阵雨";
+    case 96: case 99: return "雷雨";
+    default: return "未知";
     }
+}
+
+/* "MON" -> "周一"; day 0..2 are replaced by 今天/明天/后天 before this runs. */
+static const char *weekday_zh(const char *name)
+{
+    static const char *const k_week[7] = {"周日", "周一", "周二", "周三",
+                                          "周四", "周五", "周六"};
+    static const char *const k_en[7] = {"SUN", "MON", "TUE", "WED",
+                                        "THU", "FRI", "SAT"};
+    if (name) {
+        for (int i = 0; i < 7; ++i) {
+            if (strncmp(name, k_en[i], 3) == 0) return k_week[i];
+        }
+    }
+    return "周--";
 }
 
 static void append_int(char *dst, size_t size, int value)
@@ -593,25 +764,6 @@ static void append_int(char *dst, size_t size, int value)
     char text[16];
     snprintf(text, sizeof(text), "%d", value);
     strlcat(dst, text, size);
-}
-
-static void observed_text(const weather_cache_t *cache, char *dst, size_t size)
-{
-    if (cache->observed_at == 0) {
-        strlcpy(dst, "OBS --", size);
-        return;
-    }
-    const time_t at = (time_t)cache->observed_at;
-    struct tm local;
-    if (localtime_r(&at, &local) == NULL) {
-        strlcpy(dst, "OBS --", size);
-        return;
-    }
-    char clock[16];
-    snprintf(clock, sizeof(clock), "%02d:%02d", local.tm_hour, local.tm_min);
-    dst[0] = '\0';
-    strlcat(dst, "OBS ", size);
-    strlcat(dst, clock, size);
 }
 
 void weather_format_lines(const weather_cache_t *cache,
@@ -623,34 +775,34 @@ void weather_format_lines(const weather_cache_t *cache,
     if (detail_line != NULL && detail_size > 0) detail_line[0] = '\0';
     if (forecast_line != NULL && forecast_size > 0) forecast_line[0] = '\0';
     if (cache == NULL || !cache->has_data) {
-        strlcpy(main_line, "WEATHER --", main_size);
+        strlcpy(main_line, "天气 --", main_size);
         return;
     }
 
     const int temperature = (cache->temp_x10 >= 0)
                                 ? (cache->temp_x10 + 5) / 10
                                 : (cache->temp_x10 - 5) / 10;
-    strlcpy(main_line, "", main_size);
+    /* Chinese order: condition first, then the temperature. */
+    strlcpy(main_line, weather_code_text(cache->code), main_size);
+    strlcat(main_line, " ", main_size);
     append_int(main_line, main_size, temperature);
-    strlcat(main_line, "C ", main_size);
-    strlcat(main_line, weather_code_text(cache->code), main_size);
+    strlcat(main_line, "°", main_size);
 
     if (detail_line != NULL && detail_size > 0) {
-        strlcpy(detail_line, "H ", detail_size);
+        strlcpy(detail_line, "最高 ", detail_size);
         append_int(detail_line, detail_size, cache->today_max);
-        strlcat(detail_line, " L ", detail_size);
+        strlcat(detail_line, "° / 最低 ", detail_size);
         append_int(detail_line, detail_size, cache->today_min);
-        strlcat(detail_line, " ", detail_size);
-        char observed[12];
-        observed_text(cache, observed, sizeof(observed));
-        strlcat(detail_line, observed, detail_size);
+        strlcat(detail_line, "°", detail_size);
     }
 
     if (forecast_line != NULL && forecast_size > 0) {
+        static const char *const k_day[3] = {"今天", "明天", "后天"};
         for (int i = 0; i < cache->day_count && i < WEATHER_DAY_COUNT; ++i) {
             if (!cache->days[i].valid) continue;
-            if (forecast_line[0] != '\0') strlcat(forecast_line, " ", forecast_size);
-            strlcat(forecast_line, i == 0 ? "TOD" : cache->days[i].weekday, forecast_size);
+            if (forecast_line[0] != '\0') strlcat(forecast_line, "  ", forecast_size);
+            strlcat(forecast_line, i < 3 ? k_day[i] : weekday_zh(cache->days[i].weekday),
+                    forecast_size);
             strlcat(forecast_line, " ", forecast_size);
             append_int(forecast_line, forecast_size, cache->days[i].max_c);
             strlcat(forecast_line, "/", forecast_size);
@@ -663,9 +815,9 @@ void weather_publish_page(void)
 {
     weather_cache_t cache;
     weather_cache_get(&cache);
-    char main_line[24];
-    char detail_line[48];
-    char forecast_line[80];
+    char main_line[40];
+    char detail_line[64];
+    char forecast_line[96];
     weather_format_lines(&cache, main_line, sizeof(main_line),
                          detail_line, sizeof(detail_line),
                          forecast_line, sizeof(forecast_line));

@@ -39,7 +39,10 @@ static const char *TAG = "power";
 #define POWER_NVS_NS         "pwrmgr"
 #define POWER_NVS_INTERVAL   "interval_min"
 #define POWER_NVS_MODE       "mode"
-#define POWER_SNTP_SERVER    "pool.ntp.org"
+/* China pool first, global pool as a second candidate; SNTP uses the first
+ * reply, so one of them is enough in either region. */
+#define POWER_SNTP_SERVER    "cn.pool.ntp.org"
+#define POWER_SNTP_FALLBACK  "pool.ntp.org"
 /* Mount + append + unmount must fit here; a missing or slow card is skipped. */
 #define POWER_LOG_BUDGET_US  (3 * 1000 * 1000)
 
@@ -70,6 +73,7 @@ static power_mgr_config_t s_cfg = {
 };
 static bool s_pin25, s_pin4, s_pin28, s_pin23;
 static bool s_maintenance_boot;
+static bool s_motion_boot;
 static const char *s_last_wake = "poweron";
 
 /* Wrap safe millisecond clock; 32-bit keeps the read atomic across tasks. */
@@ -143,6 +147,11 @@ power_mgr_config_t power_mgr_config(void)
 bool power_mgr_boot_maintenance(void)
 {
     return s_maintenance_boot;
+}
+
+bool power_mgr_motion_wake(void)
+{
+    return s_motion_boot;
 }
 
 void power_mgr_promote_wake(void)
@@ -237,11 +246,14 @@ static bool classify_boot(void)
         s_last_wake = "gpio";
         return false;
     case ESP_SLEEP_WAKEUP_GPIO: {
-        /* The GPIO wake status is a bit mask; GPIO4 is the accelerometer. */
+        /* The GPIO wake status is a bit mask; GPIO4 is the accelerometer. The
+         * boot is classified interactive, but app_main() asks the sensor for a
+         * pickup verdict first and sleeps again when it says no. */
         const uint64_t mask = esp_sleep_get_gpio_wakeup_status();
         if (mask & (1ULL << (int)imu_irq)) {
             s_last_wake = "motion";
-            ESP_LOGI(TAG, "motion wake on GPIO%d: interactive session", (int)imu_irq);
+            s_motion_boot = true;
+            ESP_LOGI(TAG, "motion wake on GPIO%d: checking pickup", (int)imu_irq);
         } else {
             s_last_wake = "gpio";
         }
@@ -284,24 +296,6 @@ void power_mgr_set_wake_cb(power_mgr_wake_cb_t cb)
 void power_mgr_set_maintenance_cb(power_mgr_maintenance_cb_t cb)
 {
     s_maint_cb = cb;
-}
-
-/* Advertise the low power state on the bistable panel; it stays readable
- * while the MCU sleeps and after a PMIC shutdown. Caller holds the lock. */
-static void show_low_power_page(void)
-{
-    char battery[24];
-    const int soc = axp2101_battery_percent();
-    if (soc >= 0) {
-        snprintf(battery, sizeof(battery), "Battery %d%%", soc);
-    } else {
-        snprintf(battery, sizeof(battery), "AP is closed");
-    }
-    esp_err_t err = screen_ui_show_message("LOW POWER", "WiFi AP off",
-                                           "Press POWER key", battery);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "low power page: %s", esp_err_to_name(err));
-    }
 }
 
 static void power_off(void)
@@ -440,15 +434,16 @@ esp_err_t power_mgr_deep_sleep(void)
 #endif
 }
 
-/* SNTP one-shot for the maintenance wake; returns false when the clock did not
- * sync inside the budget. */
-static bool maintenance_sntp(uint64_t budget_ms)
+/* SNTP one-shot shared by the maintenance wake and an interactive boot. The
+ * RTC only survives a power cycle when its coin cell is fitted; without one
+ * the clock would otherwise stay at the firmware build time forever, because
+ * an interactive session never reaches the maintenance path. */
+bool power_mgr_sync_time(uint32_t budget_ms)
 {
-    if (budget_ms == 0) {
-        return false;
-    }
+    if (budget_ms == 0) return false;
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, POWER_SNTP_SERVER);
+    esp_sntp_setservername(1, POWER_SNTP_FALLBACK);
     esp_sntp_init();
     const int64_t deadline_us = esp_timer_get_time() + (int64_t)budget_ms * 1000;
     bool synced = false;
@@ -460,7 +455,14 @@ static bool maintenance_sntp(uint64_t budget_ms)
         vTaskDelay(pdMS_TO_TICKS(100));
     }
     esp_sntp_stop();
-    return synced;
+    if (!synced) {
+        ESP_LOGW(TAG, "SNTP not synced in %u ms", (unsigned)budget_ms);
+        return false;
+    }
+    const esp_err_t save = pcf8563_save_system_time();
+    ESP_LOGI(TAG, "SNTP ok (%lld), RTC write %s", (long long)time(NULL),
+             esp_err_to_name(save));
+    return true;
 }
 
 /* One CSV row per timer wake. Mounting and unmounting stay inside a 3 s budget
@@ -538,12 +540,7 @@ void power_mgr_maintenance_session(void)
             budget_ms = (uint64_t)left_ms < POWER_MAINT_SNTP_MS
                             ? (uint64_t)left_ms : (uint64_t)POWER_MAINT_SNTP_MS;
         }
-        if (maintenance_sntp(budget_ms)) {
-            esp_err_t save = pcf8563_save_system_time();
-            ESP_LOGI(TAG, "SNTP ok, RTC write %s", esp_err_to_name(save));
-        } else {
-            ESP_LOGW(TAG, "SNTP not synced");
-        }
+        (void)power_mgr_sync_time((uint32_t)budget_ms);
         /* Weather is a direct step after SNTP, not an s_maint_cb hook: the
          * hook is documented as "no panel", and the page draw below must see
          * the fresh cache in this same pass. Disabled skips the network call
@@ -581,9 +578,9 @@ void power_mgr_maintenance_session(void)
 
     /* Panel init is on demand: an unchanged page must not touch SPI, the image
      * slots or the glass. The RTC still gives a usable local date when the
-     * network or SNTP failed, so the page is drawn in every case. */
-    content_config_t content_cfg;
-    if (content_config_get(&content_cfg) == ESP_OK && content_cfg.enabled &&
+     * network or SNTP failed, so the page is drawn in every case. A picture
+     * left on the glass is never replaced by the timer. */
+    if (screen_rotation_last_page() == SCREEN_PAGE_CONTENT &&
         content_page_needs_redraw(false)) {
         esp_err_t panel_err = screen_driver_init();
         if (panel_err == ESP_OK) panel_err = screen_rotation_init();
@@ -762,23 +759,21 @@ static void enter_low_power(void)
     }
 
     /* The address strip marks the awake state, so it goes away first. The
-     * standby information page then replaces whatever is on the glass: it is a
-     * firmware page and never consumes a picture slot. A disabled page falls
-     * back to the old picture cycle (or the low power notice when no picture
-     * has ever been stored). */
+     * viewer's page stays: the standby page is redrawn without the strip, a
+     * picture is replayed as the same picture without the strip, and a picture
+     * is never swapped for another one on idle. */
     screen_rotation_lock();
     screen_rotation_set_overlay(NULL);
-    content_config_t content_cfg;
-    (void)content_config_get(&content_cfg);
     if (screen_rotation_hidden()) {
         /* Deliberately blanked: nothing to draw, keep it that way. */
-    } else if (content_cfg.enabled && content_page_redraw(false)) {
-        /* Standby page is on the glass. */
+    } else if (screen_rotation_last_page() == SCREEN_PAGE_CONTENT) {
+        if (!content_page_redraw(false)) ESP_LOGW(TAG, "standby page failed");
     } else if (screen_rotation_has_images()) {
-        esp_err_t swap = screen_rotation_show_next(false);
-        if (swap != ESP_OK) ESP_LOGW(TAG, "idle picture: %s", esp_err_to_name(swap));
+        esp_err_t replay = screen_rotation_show_current(false);
+        if (replay != ESP_OK) ESP_LOGW(TAG, "idle picture: %s", esp_err_to_name(replay));
     } else {
-        show_low_power_page();
+        /* The remembered picture is gone: the page is the only screen. */
+        (void)content_page_redraw(false);
     }
     screen_rotation_unlock();
 

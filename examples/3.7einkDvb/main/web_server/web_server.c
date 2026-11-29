@@ -1474,10 +1474,10 @@ static esp_err_t send_content_json(httpd_req_t *req)
 
     char json[512];
     const int used = snprintf(json, sizeof(json),
-        "{\"ok\":true,\"enabled\":%s,\"note\":[\"%.32s\",\"%.32s\"],"
-        "\"countdown_date\":\"%.10s\",\"countdown_label\":\"%.16s\","
+        "{\"ok\":true,\"note\":[\"%.63s\",\"%.63s\"],"
+        "\"countdown_date\":\"%.10s\",\"countdown_label\":\"%.15s\","
         "\"last_draw\":%u,\"last_fingerprint\":\"%08x\",\"refreshed\":%s}",
-        cfg.enabled ? "true" : "false", cfg.note[0], cfg.note[1],
+        cfg.note[0], cfg.note[1],
         cfg.countdown_date, cfg.countdown_label,
         (unsigned)status.drawn_at, (unsigned)status.fingerprint,
         status.refreshed ? "true" : "false");
@@ -1506,12 +1506,6 @@ static esp_err_t content_post_handler(httpd_req_t *req)
 
     cJSON *root = cJSON_ParseWithOpts(body, NULL, true);
     bool valid = cJSON_IsObject(root);
-
-    const cJSON *enabled = cJSON_GetObjectItemCaseSensitive(root, "enabled");
-    if (enabled) {
-        valid = valid && cJSON_IsBool(enabled);
-        if (valid) cfg.enabled = cJSON_IsTrue(enabled);
-    }
 
     const cJSON *notes = cJSON_GetObjectItemCaseSensitive(root, "note");
     if (notes) {
@@ -1553,7 +1547,8 @@ static esp_err_t content_post_handler(httpd_req_t *req)
     cJSON_Delete(root);
     if (!valid) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                            "enabled, note[2] (32 ASCII), countdown_date, label (16 ASCII)");
+                            "note[2] (63 UTF-8 bytes), countdown_date, "
+                            "label (15 UTF-8 bytes)");
         return ESP_FAIL;
     }
     const esp_err_t err = content_config_set(&cfg);

@@ -7,19 +7,20 @@
 
 #include "esp_err.h"
 
+/* Limits are UTF-8 bytes: 63 bytes is 21 Chinese characters, one full line at
+ * 16 px on the 480 px panel. */
 #define CONTENT_NOTE_LINES 2
-#define CONTENT_NOTE_MAX   32
-#define CONTENT_LABEL_MAX  16
+#define CONTENT_NOTE_MAX   63
+#define CONTENT_LABEL_MAX  15
 #define CONTENT_DATE_MAX   10
-#define CONTENT_WEATHER_MAX 23
-#define CONTENT_WEATHER_MAIN_MAX     23
-#define CONTENT_WEATHER_DETAIL_MAX   39
-#define CONTENT_WEATHER_FORECAST_MAX 79
+#define CONTENT_WEATHER_MAIN_MAX     39
+#define CONTENT_WEATHER_DETAIL_MAX   63
+#define CONTENT_WEATHER_FORECAST_MAX 95
 
 /* Persisted under NVS namespace "content". The information page is a firmware
- * page: it never consumes a picture slot. */
+ * page: it never consumes a picture slot, and it is always available — the
+ * side button toggles it against the pictures. */
 typedef struct {
-    bool enabled;                                     /* default true */
     char note[CONTENT_NOTE_LINES][CONTENT_NOTE_MAX + 1];
     char countdown_date[CONTENT_DATE_MAX + 1];        /* "YYYY-MM-DD" or "" */
     char countdown_label[CONTENT_LABEL_MAX + 1];
@@ -27,15 +28,16 @@ typedef struct {
 
 /* Load defaults when the namespace is missing. Always fills `out`. */
 esp_err_t content_config_get(content_config_t *out);
-/* Validates and stores all fields. Printable ASCII only; quotes and
- * backslashes are rejected so the JSON API can echo the values. */
+/* Validates and stores all fields. Valid UTF-8 without control characters;
+ * ASCII quotes and backslashes are rejected so the JSON API can echo them. */
 esp_err_t content_config_set(const content_config_t *cfg);
-/* True for printable ASCII (0x20..0x7e, no quote/backslash) within max. */
+/* True for valid UTF-8 (no control characters, no ASCII quote/backslash)
+ * within max bytes. */
 bool content_config_note_ok(const char *text, size_t max);
 
-/* Weather block input: main line ("18C CLEAR", large), detail line
- * ("H 22 L 11 OBS 14:32", small) and forecast line ("TOD 22/11 WED ...",
- * small). NULL or empty main_line restores the single "WEATHER --" placeholder
+/* Weather block input: main line ("多云 18°", large), detail line
+ * ("最高 22° / 最低 11°", small) and forecast line ("今天 22/11 ...",
+ * small). NULL or empty main_line restores the single "天气 --" placeholder
  * and clears the other two. Every non-empty segment is part of the
  * fingerprint. The renderer truncates an over-wide forecast at a word
  * boundary instead of overflowing the frame. */

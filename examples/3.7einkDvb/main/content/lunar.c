@@ -235,15 +235,23 @@ static double sun_apparent_longitude(double jd_tt)
     return longitude;
 }
 
-/* Index 0 is the term at 285 degrees (Minor Cold, early January); the list
- * runs forward 15 degrees at a time and ends at the winter solstice (270). */
+/* Index 0 is the term at 285 degrees (小寒, early January); the list runs
+ * forward 15 degrees at a time and ends at the winter solstice (冬至). */
 static const char *const k_term_names[24] = {
-    "MINOR COLD", "MAJOR COLD", "START OF SPRING", "RAIN WATER",
-    "AWAKENING OF INSECTS", "SPRING EQUINOX", "PURE BRIGHTNESS", "GRAIN RAIN",
-    "START OF SUMMER", "GRAIN FULL", "GRAIN IN EAR", "SUMMER SOLSTICE",
-    "MINOR HEAT", "MAJOR HEAT", "START OF AUTUMN", "END OF HEAT",
-    "WHITE DEW", "AUTUMN EQUINOX", "COLD DEW", "FROST DESCENT",
-    "START OF WINTER", "MINOR SNOW", "MAJOR SNOW", "WINTER SOLSTICE",
+    "小寒", "大寒", "立春", "雨水", "惊蛰", "春分", "清明", "谷雨",
+    "立夏", "小满", "芒种", "夏至", "小暑", "大暑", "立秋", "处暑",
+    "白露", "秋分", "寒露", "霜降", "立冬", "小雪", "大雪", "冬至",
+};
+
+/* 正月..腊月, then 初一..三十. */
+static const char *const k_month_names[12] = {
+    "正月", "二月", "三月", "四月", "五月", "六月",
+    "七月", "八月", "九月", "十月", "冬月", "腊月",
+};
+static const char *const k_day_names[30] = {
+    "初一", "初二", "初三", "初四", "初五", "初六", "初七", "初八", "初九", "初十",
+    "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十",
+    "廿一", "廿二", "廿三", "廿四", "廿五", "廿六", "廿七", "廿八", "廿九", "三十",
 };
 
 static int term_index(double longitude)
@@ -276,6 +284,16 @@ bool lunar_solar_term_name(int year, int month, int day, char *name, size_t size
     const double jd_ut = julian_day_ut(year, month, day, 15.9999);
     const double jd_tt = jd_ut + delta_t_seconds(year) / 86400.0;
     copy_text(name, size, k_term_names[term_index(sun_apparent_longitude(jd_tt))]);
+    return true;
+}
+
+bool lunar_month_day_text(int month, int day, bool leap, char *dst, size_t size)
+{
+    if (!dst || size < 2 || month < 1 || month > 12 || day < 1 || day > 30) {
+        return false;
+    }
+    (void)snprintf(dst, size, "%s%s%s", leap ? "闰" : "",
+                   k_month_names[month - 1], k_day_names[day - 1]);
     return true;
 }
 

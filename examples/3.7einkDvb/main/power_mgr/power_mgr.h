@@ -140,6 +140,16 @@ typedef void (*power_mgr_maintenance_cb_t)(void);
 void power_mgr_boot_init(void);
 /* True when this boot was a scheduled timer wake (maintenance session). */
 bool power_mgr_boot_maintenance(void);
+/* True when the accelerometer interrupt brought the chip back. app_main() asks
+ * the sensor for a pickup verdict before it starts the interactive session, so
+ * a device in a moving bag cannot boot the radio and the panel per step. */
+bool power_mgr_motion_wake(void);
+
+/* One-shot SNTP (cn pool + global pool). On success the clock is written to
+ * the PCF8563. Used by the maintenance wake and by an interactive boot once
+ * the STA link is up, so a board without an RTC coin cell still shows the
+ * right date while USB-powered. */
+bool power_mgr_sync_time(uint32_t budget_ms);
 /* A latched PWRON press was found during a timer wake: treat the session as
  * interactive from now on. */
 void power_mgr_promote_wake(void);

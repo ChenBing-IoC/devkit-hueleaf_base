@@ -3,6 +3,7 @@
 #include "axp2101.h"
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdio.h>
@@ -26,13 +27,27 @@
 static const char *TAG = "main";
 static TaskHandle_t s_screen_task;
 /* Set when the AP password changed from the web page: the next screen pass
- * must show the setup text even if the standby page is enabled, otherwise the
- * user sees a panel that no longer matches the password they just set. */
+ * must show the setup text, otherwise the user sees a panel that no longer
+ * matches the password they just set. */
 static bool s_force_setup;
 static bool s_factory_reset;
+/* A cold boot opens on the information page; a deep-sleep wake resumes the
+ * page that was left on the glass (see screen_rotation_last_page()). */
+static bool s_boot_content;
+/* Boot sync/page handshake: one SNTP+weather pass per boot, one page request. */
+static bool s_boot_sync_started;
+static bool s_boot_page_requested;
 
 #define SCREEN_EVENT_NETWORK  (1u << 0)
 #define SCREEN_EVENT_PMIC_IRQ (1u << 1)
+#define SCREEN_EVENT_CLOCK    (1u << 2)
+#define SCREEN_EVENT_SHOW_PAGE (1u << 3)
+
+/* Cached weather younger than this is reused when the page is requested. */
+#define PAGE_WEATHER_MAX_AGE_S 1800
+
+static void show_content_page(bool refresh_weather);
+static void request_content_page(void);
 
 static void IRAM_ATTR pmic_irq_handler(void *arg)
 {
@@ -66,11 +81,22 @@ static esp_err_t setup_pmic_irq(void)
     return ESP_OK;
 }
 
+static void network_strip(char *dst, size_t size)
+{
+    char ip[16];
+    if (!dst || size == 0) return;
+    wifi_mgr_get_ip(ip, sizeof(ip));
+    if (ip[0] == '\0') {
+        dst[0] = '\0';   /* no address yet: no strip rather than "AP " */
+        return;
+    }
+    snprintf(dst, size, "%s %s", wifi_mgr_is_sta_up() ? "STA" : "AP", ip);
+}
+
 static void show_network_page(bool force_setup)
 {
-    char url[48], ip[16], strip[24], ap_pass[64];
+    char url[48], strip[24], ap_pass[64];
     wifi_mgr_service_url(url, sizeof(url));
-    wifi_mgr_get_ip(ip, sizeof(ip));
     (void)netcfg_get_ap_password(ap_pass, sizeof(ap_pass));
     screen_rotation_lock();
     /* A deliberately blanked panel stays blank until the next key press. */
@@ -78,36 +104,41 @@ static void show_network_page(bool force_setup)
         screen_rotation_unlock();
         return;
     }
-    /* With the standby page enabled it is the primary screen, awake included:
-     * it draws its own status line with the live address, so no picture and no
-     * driver overlay are needed. Pictures return only on BOOT or a gesture.
-     * The exception is a password change: the AP credentials must be on the
-     * glass right away. */
-    content_config_t content_cfg;
-    const bool connected = wifi_mgr_is_sta_up();
-    /* Provisioning mode (AP only) always shows SSID + password: without
-     * the credentials on the glass the open setup page is unreachable. */
-    if (!force_setup && connected &&
-        content_config_get(&content_cfg) == ESP_OK && content_cfg.enabled) {
+    /* The standby page is the default screen whether or not a router is
+     * reachable: in AP-only mode it carries the SSID/password line, so the
+     * old provisioning screen is only needed when the credentials just
+     * changed (force_setup). */
+    if (!force_setup) {
+        /* A cold boot opens on the standby page; a wake resumes whatever the
+         * viewer left on the glass. Both draw their own status/address, so no
+         * driver overlay is needed. */
+        const bool boot_page = s_boot_content;
+        s_boot_content = false;
+        if (boot_page || screen_rotation_last_page() == SCREEN_PAGE_CONTENT) {
+            const bool drawn = content_page_redraw(true);
+            screen_rotation_unlock();
+            if (!drawn) ESP_LOGW(TAG, "content page + address failed");
+            return;
+        }
+        if (screen_rotation_has_images()) {
+            network_strip(strip, sizeof(strip));
+            screen_rotation_set_overlay(strip);
+            esp_err_t err = screen_rotation_show_image();
+            screen_rotation_unlock();
+            if (err != ESP_OK) ESP_LOGW(TAG, "picture + address: %s", esp_err_to_name(err));
+            return;
+        }
+        /* The remembered picture is gone (cache erased): fall back to the page. */
         const bool drawn = content_page_redraw(true);
         screen_rotation_unlock();
-        if (!drawn) ESP_LOGW(TAG, "content page + address failed");
+        if (!drawn) ESP_LOGW(TAG, "content fallback failed");
         return;
     }
-    /* Awake with a picture on the glass: the address strip is the awake marker.
-     * Idle entry replaces the picture and drops the strip again. */
-    if (!force_setup && connected && screen_rotation_has_images()) {
-        snprintf(strip, sizeof(strip), "%s %s", wifi_mgr_is_sta_up() ? "STA" : "AP", ip);
-        screen_rotation_set_overlay(strip);
-        esp_err_t err = screen_rotation_show_image();
-        screen_rotation_unlock();
-        if (err != ESP_OK) ESP_LOGW(TAG, "picture + address: %s", esp_err_to_name(err));
-        return;
-    }
+    /* Password changed or factory reset: the credentials must be on the glass
+     * before the user leaves the page. */
     screen_rotation_set_overlay(NULL);
-    ESP_LOGI(TAG, "screen %s  %s", connected ? "LAN QR" : "setup text", url);
-    esp_err_t err = connected ? screen_ui_show_link_qr("Scan to upload", url)
-                              : screen_ui_show_setup(url, WIFI_AP_SSID, ap_pass);
+    ESP_LOGI(TAG, "setup text %s", url);
+    esp_err_t err = screen_ui_show_setup(url, WIFI_AP_SSID, ap_pass);
     screen_rotation_unlock();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "network page failed: %s", esp_err_to_name(err));
@@ -163,12 +194,140 @@ static void screen_task(void *arg)
         } else if (events & SCREEN_EVENT_NETWORK) {
             show_network_page(s_force_setup);
             s_force_setup = false;
+        } else if (events & SCREEN_EVENT_CLOCK) {
+            /* SNTP corrected the clock after the page was drawn (a board
+             * without an RTC cell boots on the firmware build time): refresh
+             * only when the date/lunar/term fingerprint actually changed. */
+            for (;;) {
+                while (web_server_screen_busy()) vTaskDelay(pdMS_TO_TICKS(25));
+                screen_rotation_lock();
+                if (!web_server_screen_busy()) break;
+                screen_rotation_unlock();
+            }
+            if (!screen_rotation_hidden() && screen_rotation_shows_content()) {
+                if (!content_page_show(true)) ESP_LOGI(TAG, "clock: page unchanged");
+            }
+            screen_rotation_unlock();
+        } else if (events & SCREEN_EVENT_SHOW_PAGE) {
+            show_content_page(true);
         }
     }
 }
 
+/* Long press on the side button: refresh stale weather first (one attempt,
+ * short budget, only when the STA link is up), then draw the page once. The
+ * caller is the screen task; the rotation lock is taken only around the page
+ * draw, never across the network call. */
+static void request_content_page(void)
+{
+    if (s_screen_task) xTaskNotify(s_screen_task, SCREEN_EVENT_SHOW_PAGE, eSetBits);
+}
+
+static void show_content_page(bool refresh_weather)
+{
+    if (refresh_weather) {
+        weather_config_t cfg;
+        weather_cache_t cache;
+        weather_config_get(&cfg);
+        weather_cache_get(&cache);
+        const int age = (cfg.enabled && cache.has_data) ? weather_age_seconds(&cache) : -1;
+        if (cfg.enabled && wifi_mgr_is_sta_up() &&
+            (age < 0 || age > PAGE_WEATHER_MAX_AGE_S)) {
+            if (weather_fetch_once(6000) == ESP_OK) {
+                screen_rotation_lock();
+                weather_publish_page();
+                screen_rotation_unlock();
+            }
+        }
+    }
+    for (;;) {
+        while (web_server_screen_busy()) vTaskDelay(pdMS_TO_TICKS(25));
+        screen_rotation_lock();
+        if (!web_server_screen_busy()) break;
+        screen_rotation_unlock();
+    }
+    if (!screen_rotation_hidden()) {
+        if (!content_page_redraw(true)) ESP_LOGW(TAG, "content page request failed");
+    }
+    screen_rotation_unlock();
+}
+
+/* Boot sequence: sync the clock first, then request the first page, then (if
+ * the cached weather is old) fetch it and let the CLOCK event redraw when the
+ * fingerprint changed. A timer covers AP-only boots where on_lan_ready never
+ * fires. Without the SNTP step an interactive session (USB charging, or a key
+ * wake on a board without an RTC cell) would keep the compile-time date. */
+#define BOOT_SNTP_BUDGET_MS       5000
+#define BOOT_PAGE_TIMEOUT_MS      10000
+
+static void request_boot_page(void)
+{
+    if (__atomic_exchange_n(&s_boot_page_requested, true, __ATOMIC_ACQ_REL)) return;
+    if (s_screen_task) xTaskNotify(s_screen_task, SCREEN_EVENT_NETWORK, eSetBits);
+}
+
+static void boot_sync_task(void *arg)
+{
+    (void)arg;
+    const bool synced = power_mgr_sync_time(BOOT_SNTP_BUDGET_MS);
+    ESP_LOGI(TAG, "boot clock sync %s", synced ? "ok" : "not synced");
+
+    weather_config_t cfg;
+    weather_cache_t cache;
+    weather_config_get(&cfg);
+    weather_cache_get(&cache);
+    const int age = (cfg.enabled && cache.has_data) ? weather_age_seconds(&cache) : -1;
+    const bool stale = cfg.enabled && (age < 0 || age > PAGE_WEATHER_MAX_AGE_S);
+
+    if (cfg.enabled && !synced) {
+        /* SNTP is blocked: the HTTPS Date header is the only clock source, so
+         * fetch before the first draw instead of painting the wrong date. */
+        const esp_err_t err = weather_fetch(WEATHER_FETCH_TIMEOUT_MS);
+        ESP_LOGI(TAG, "boot weather (clock fallback) %s", esp_err_to_name(err));
+        if (err == ESP_OK) {
+            screen_rotation_lock();
+            weather_publish_page();
+            screen_rotation_unlock();
+        }
+    }
+
+    /* Draw now: with a working SNTP the date is already correct, and waiting
+     * for the weather round trip would delay the panel on every boot. */
+    request_boot_page();
+
+    if (cfg.enabled && synced && stale) {
+        const esp_err_t err = weather_fetch(WEATHER_FETCH_TIMEOUT_MS);
+        ESP_LOGI(TAG, "boot weather %s (cache age %d s)", esp_err_to_name(err), age);
+        if (err == ESP_OK) {
+            screen_rotation_lock();
+            weather_publish_page();
+            screen_rotation_unlock();
+            /* Redraw only when the page is on the glass and the fingerprint
+             * changed; the handler checks both. */
+            if (s_screen_task) xTaskNotify(s_screen_task, SCREEN_EVENT_CLOCK, eSetBits);
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+static void boot_page_timeout(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(BOOT_PAGE_TIMEOUT_MS));
+    if (!__atomic_load_n(&s_boot_sync_started, __ATOMIC_ACQUIRE)) request_boot_page();
+    vTaskDelete(NULL);
+}
+
 static void on_lan_ready(void)
 {
+    if (!__atomic_exchange_n(&s_boot_sync_started, true, __ATOMIC_ACQ_REL)) {
+        if (xTaskCreate(boot_sync_task, "boot_sync", 4096, NULL, 4, NULL) != pdPASS) {
+            ESP_LOGW(TAG, "boot sync task not started");
+            request_boot_page();
+        }
+        return;
+    }
+    /* Later link-up events (reconnect, wake) just redraw with the new address. */
     if (s_screen_task) {
         xTaskNotify(s_screen_task, SCREEN_EVENT_NETWORK, eSetBits);
     }
@@ -191,6 +350,11 @@ static void on_net_config_changed(void)
 void app_main(void)
 {
     ESP_LOGI(TAG, "Eink E6 3.7  ESP32-C5");
+
+    /* Deep sleep keeps the panel pixels and the RTC page marker, so a timer or
+     * key wake can resume the page on the glass. Every other reset starts on
+     * the information page. */
+    s_boot_content = esp_reset_reason() != ESP_RST_DEEPSLEEP;
 
     /* The standby information page, lunar calendar and countdown all use the
      * local calendar date. China Standard Time is UTC+8 without DST; set this
@@ -237,11 +401,13 @@ void app_main(void)
     }
 
     /* The PMIC is reachable: read the power key latch before anything else so
-     * a press during the sleep upgrades this timer wake to an interactive
-     * session (the only key path when GPIO25 cannot wake the MCU). */
+     * a press during the sleep upgrades this timer or motion wake to an
+     * interactive session (the only key path when GPIO25 cannot wake the MCU).
+     * Reading also consumes the latch, so a rejected motion wake must not read
+     * it first: the next timer wake would lose the press otherwise. */
     const bool maintenance = power_mgr_boot_maintenance();
     bool pwron_latched = false;
-    if (maintenance) {
+    if (maintenance || power_mgr_motion_wake()) {
         esp_err_t pwr_err = axp2101_take_pwron_short_press(&pwron_latched);
         if (pwr_err != ESP_OK) {
             ESP_LOGW(TAG, "PWRON read: %s", esp_err_to_name(pwr_err));
@@ -280,6 +446,18 @@ void app_main(void)
         }
     }
 
+    /* A motion wake is only worth a full session when the sensor agrees that
+     * the device was picked up. A bag that keeps bumping would otherwise boot
+     * WiFi, the web server and the panel per step and drain the cell in a day;
+     * reject before any of that starts and go straight back to deep sleep.
+     * A latched POWER press always wins over the pickup check. */
+    if (power_mgr_motion_wake() && !pwron_latched && !imu_app_pickup_confirmed()) {
+        ESP_LOGI(TAG, "motion wake rejected: back to deep sleep");
+        esp_err_t sleep_err = power_mgr_deep_sleep();
+        ESP_LOGW(TAG, "motion wake rejected but sleep failed: %s, continuing",
+                 esp_err_to_name(sleep_err));
+    }
+
     /* A scheduled wake runs the maintenance session and returns to deep sleep;
      * a latched key turns it into the normal interactive boot below. */
     if (maintenance) {
@@ -305,6 +483,12 @@ void app_main(void)
 
     ESP_ERROR_CHECK(screen_driver_init());
     ESP_ERROR_CHECK(screen_rotation_init());
+    /* The side button's long press draws the standby page; register before the
+     * first draw so the button works even while the panel shows a notice.
+     * The strip callback keeps the awake marker on pictures the button shows. */
+    screen_rotation_set_content_redraw(content_page_redraw);
+    screen_rotation_set_page_request(request_content_page);
+    screen_rotation_set_strip_cb(network_strip);
     if (s_factory_reset) {
         /* Keep the notice on the glass long enough to read before the setup
          * page (which shows the new default password) replaces it. */
@@ -324,7 +508,11 @@ void app_main(void)
     } else {
         wifi_mgr_set_ready_cb(on_lan_ready);
         web_server_set_net_changed_cb(on_net_config_changed);
-        xTaskNotify(s_screen_task, SCREEN_EVENT_NETWORK, eSetBits);
+        /* The page is requested by boot_sync_task (after SNTP) or by this
+         * timeout when no router link ever comes up (AP-only). */
+        if (xTaskCreate(boot_page_timeout, "boot_page", 2048, NULL, 2, NULL) != pdPASS) {
+            request_boot_page();
+        }
     }
 
     /* Gestures need the panel rotation lock and the web server: start after

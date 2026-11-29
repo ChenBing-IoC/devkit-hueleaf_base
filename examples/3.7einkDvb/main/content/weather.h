@@ -10,7 +10,10 @@
 #define WEATHER_LABEL_MAX        16
 #define WEATHER_DAY_COUNT        4
 #define WEATHER_ERROR_MAX        24
-#define WEATHER_FETCH_TIMEOUT_MS 8000
+/* Per-attempt network budget. The request is tried twice on transport errors,
+ * so a slow international route gets a second chance without blocking the
+ * maintenance session longer than its 120 s cap. */
+#define WEATHER_FETCH_TIMEOUT_MS 15000
 
 /* Persisted under NVS namespace "weather". Coordinates are stored as fixed
  * point (degrees x 10000) so they survive NVS without float blobs and print
@@ -22,9 +25,9 @@ typedef struct {
     char label[WEATHER_LABEL_MAX + 1];        /* printable ASCII, may be empty */
 } weather_config_t;
 
-/* One forecast day. weekday is three uppercase letters; day 0 is "TOD" when
- * the renderer formats it. Struct layout is part of the NVS blob, bump
- * WEATHER_CACHE_VERSION when it changes. */
+/* One forecast day. weekday is three uppercase letters (the formatter maps it
+ * to 周一… and replaces days 0..2 with 今天/明天/后天). Struct layout is part of
+ * the NVS blob, bump WEATHER_CACHE_VERSION when it changes. */
 typedef struct {
     char weekday[4];
     int8_t max_c;
@@ -60,6 +63,10 @@ bool weather_label_ok(const char *text);
  * Returns within timeout_ms (plus a small scheduling margin). */
 esp_err_t weather_fetch(uint32_t timeout_ms);
 
+/* Same request with a single attempt: used when a button press must not wait
+ * for a retry (the standby page is drawn straight afterwards). */
+esp_err_t weather_fetch_once(uint32_t timeout_ms);
+
 void weather_cache_get(weather_cache_t *out);
 /* Seconds since observed_at, or -1 when unknown / clock unset. */
 int weather_age_seconds(const weather_cache_t *cache);
@@ -68,9 +75,9 @@ const char *weather_code_text(int code);
 /* "39.9042" / "-0.5000" from degrees x 10000. */
 void weather_coord_text(int32_t e4, char *dst, size_t size);
 
-/* Builds the three standby-page lines: "18C CLEAR", "H 22 L 11 OBS 14:32"
- * and "TOD 22/11 THU 20/11 ...". Without data: main "WEATHER --" and both
- * detail and forecast empty. */
+/* Builds the three standby-page lines: "多云 18°", "最高 22° / 最低 11°"
+ * and "今天 22/11  明天 20/11 ...". Without data: main "天气 --" and both
+ * detail and forecast empty. UTF-8 throughout. */
 void weather_format_lines(const weather_cache_t *cache,
                           char *main_line, size_t main_size,
                           char *detail_line, size_t detail_size,

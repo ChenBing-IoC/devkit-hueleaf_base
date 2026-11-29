@@ -5,6 +5,7 @@
 #include "screen_ui.h"
 
 #include "web_server.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "freertos/FreeRTOS.h"
@@ -23,7 +24,20 @@ static uint32_t s_epoch = 1, s_pending;
 static bool s_working, s_ui_current;
 static bool s_content_current;
 static screen_content_redraw_cb_t s_content_redraw;
+static screen_page_request_cb_t s_page_request;
+static screen_strip_cb_t s_strip_cb;
 static const esp_partition_t *s_partition;
+
+/* What the viewer left on the glass. RTC memory survives deep sleep (the
+ * panel keeps its pixels) and is cleared by a power cycle, where main.c
+ * starts on the information page anyway. 0 = cold boot. */
+#define LAST_PAGE_CONTENT 1U
+#define LAST_PAGE_PICTURE 2U
+RTC_DATA_ATTR static uint32_t s_last_page;
+
+/* Button work queue: one bit per action, long press handled first. */
+#define PENDING_SHORT 1U
+#define PENDING_LONG  2U
 
 /* Three picture slots share the 1 MB image_cache partition: each slot keeps a
  * 4 KB header followed by one verified six-ink frame, and the last sector
@@ -186,12 +200,24 @@ void screen_rotation_set_content_redraw(screen_content_redraw_cb_t cb)
 {
     s_content_redraw = cb;
 }
+
+void screen_rotation_set_page_request(screen_page_request_cb_t cb)
+{
+    s_page_request = cb;
+}
 void screen_rotation_note_content(void)
 {
     screen_rotation_invalidate();
     s_content_current = true;
+    s_image_current = false;
     s_ui_current = false;
     s_blank_current = false;
+    s_last_page = LAST_PAGE_CONTENT;
+}
+
+screen_page_t screen_rotation_last_page(void)
+{
+    return s_last_page == LAST_PAGE_PICTURE ? SCREEN_PAGE_PICTURE : SCREEN_PAGE_CONTENT;
 }
 
 void screen_rotation_set_overlay(const char *text)
@@ -471,6 +497,7 @@ static esp_err_t replay_image(int index, unsigned target, bool overlay)
         s_ui_current = false;
         s_content_current = false;
         s_blank_current = false;
+        s_last_page = LAST_PAGE_PICTURE;
         __atomic_store_n(&s_source_generation, report.display_generation, __ATOMIC_RELEASE);
         s_overlay_shown = r.overlay != NULL;
         snprintf(s_overlay_applied, sizeof(s_overlay_applied), "%s", r.overlay ? r.overlay : "");
@@ -495,6 +522,11 @@ bool screen_rotation_shows_image(void)
     return s_image_current && !screen_rotation_hidden();
 }
 
+bool screen_rotation_shows_content(void)
+{
+    return s_content_current && !screen_rotation_hidden();
+}
+
 /* Bring the next cached picture in rotation order to the panel. When only the
  * current picture exists it is redrawn so the awake-only strip disappears
  * (idle entry) or is left untouched (side button, already showing it).
@@ -515,6 +547,39 @@ esp_err_t screen_rotation_show_next(bool overlay)
         strcmp(s_overlay_applied, shown ? s_overlay : "") == 0) return ESP_OK;
     ESP_LOGI(TAG, "next picture: slot %d -> %d strip=%d", s_slot_current, index, (int)shown);
     return replay_image(index, screen_rotation_get(), shown);
+}
+
+/* Keep the viewer's picture: replay the current slot, never advance. Idle
+ * entry uses this to drop the awake strip without swapping the photo. */
+esp_err_t screen_rotation_show_current(bool overlay)
+{
+    const int index = s_slot_current;
+    if (index < 0 || index >= CACHE_SLOTS || !s_slots[index].valid) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const bool shown = overlay && s_overlay[0];
+    if (s_image_current && s_overlay_shown == shown &&
+        strcmp(s_overlay_applied, shown ? s_overlay : "") == 0) {
+        return ESP_OK;
+    }
+    ESP_LOGI(TAG, "replay picture: slot %d strip=%d", index, (int)shown);
+    return replay_image(index, screen_rotation_get(), shown);
+}
+
+void screen_rotation_set_strip_cb(screen_strip_cb_t cb)
+{
+    s_strip_cb = cb;
+}
+
+esp_err_t screen_rotation_show_picture(void)
+{
+    if (s_strip_cb) {
+        char strip[24] = "";
+        s_strip_cb(strip, sizeof(strip));
+        screen_rotation_set_overlay(strip);
+    }
+    return screen_rotation_shows_image() ? screen_rotation_show_next(true)
+                                         : screen_rotation_show_image();
 }
 
 /* Replay the current (or any) picture with the configured strip. Nothing is
@@ -625,7 +690,7 @@ static void picture_worker(void *arg)
     (void)arg;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        while (__atomic_load_n(&s_pending, __ATOMIC_ACQUIRE)) {
+        for (;;) {
             /* Leave an accepted upload its entire session, including gaps
              * between HTTP requests, before applying queued button presses. */
             if (web_server_screen_busy()) { vTaskDelay(pdMS_TO_TICKS(25)); continue; }
@@ -636,77 +701,119 @@ static void picture_worker(void *arg)
                 __atomic_store_n(&s_working, false, __ATOMIC_RELEASE);
                 vTaskDelay(pdMS_TO_TICKS(25)); continue;
             }
-            (void)__atomic_exchange_n(&s_pending, 0, __ATOMIC_ACQ_REL);
+            const uint32_t todo = __atomic_exchange_n(&s_pending, 0, __ATOMIC_ACQ_REL);
+            if (!todo) {
+                screen_rotation_unlock();
+                __atomic_store_n(&s_working, false, __ATOMIC_RELEASE);
+                break;
+            }
+            const char *what = "picture";
             esp_err_t err;
             if (screen_rotation_hidden()) {
                 err = ESP_OK;   /* A deliberately blanked panel stays blank. */
+                what = "blank";
+            } else if (todo & PENDING_LONG) {
+                /* Long press wins over any queued short press. Already on the
+                 * page: skip the refresh (and the weather round trip). */
+                what = "info page";
+                if (screen_rotation_shows_content()) {
+                    err = ESP_OK;
+                } else if (s_page_request) {
+                    /* Main refreshes stale weather, then redraws the page. The
+                     * callback only signals, so it is safe under the lock. */
+                    s_page_request();
+                    err = ESP_OK;
+                } else {
+                    err = (s_content_redraw && s_content_redraw(true))
+                              ? ESP_OK : ESP_ERR_INVALID_STATE;
+                }
             } else if (screen_rotation_has_images()) {
-                err = screen_rotation_show_next(true);
+                /* First press returns to the picture that was on the glass;
+                 * later presses advance the cycle. */
+                what = "picture";
+                err = screen_rotation_show_picture();
             } else {
                 err = ESP_ERR_INVALID_STATE;
-                ESP_LOGW(TAG, "next picture: no stored slot; upload one first");
+                what = "next picture";
+                ESP_LOGW(TAG, "no stored slot; upload or import a picture");
             }
             screen_rotation_unlock();
             __atomic_store_n(&s_working, false, __ATOMIC_RELEASE);
             power_mgr_note_activity();
-            ESP_LOGI(TAG, "side button next picture err=%s", esp_err_to_name(err));
+            ESP_LOGI(TAG, "side button %s err=%s", what, esp_err_to_name(err));
         }
     }
 }
+/* Short press = next picture, hold = back to the information page. Acting on
+ * release keeps a long press from also firing the short action. */
+#define PICTURE_LONG_PRESS_MS 800
 static void picture_button(void *arg)
 {
     (void)arg;
-    int raw = gpio_get_level(EINK_PICTURE_BUTTON), stable = raw;
+    int raw = gpio_get_level(EINK_PICTURE_BUTTON);
     TickType_t changed = xTaskGetTickCount();
-    bool armed = false; /* Ignore a BOOT button still held during power-on. */
+    bool armed = raw != EINK_PICTURE_BUTTON_ACTIVE_LEVEL;
+    bool pressed = false;
+    bool long_fired = false;
+    TickType_t press_at = 0;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(10));
         const int value = gpio_get_level(EINK_PICTURE_BUTTON);
         const TickType_t now = xTaskGetTickCount();
         if (value != raw) { raw = value; changed = now; }
         if ((TickType_t)(now - changed) < pdMS_TO_TICKS(30)) continue;
-        if (raw != EINK_PICTURE_BUTTON_ACTIVE_LEVEL) armed = true;
-        if (raw == stable) continue;
-        stable = raw;
-        if (stable == EINK_PICTURE_BUTTON_ACTIVE_LEVEL && armed) {
-            armed = false; /* Keep libc/logging off the small GPIO polling stack. */
-            (void)__atomic_add_fetch(&s_pending, 1, __ATOMIC_ACQ_REL);
-            xTaskNotifyGive(s_worker);
+
+        if (raw == EINK_PICTURE_BUTTON_ACTIVE_LEVEL) {
+            if (!pressed) {
+                pressed = true;
+                long_fired = false;
+                press_at = now;
+            } else if (!long_fired &&
+                       (TickType_t)(now - press_at) >= pdMS_TO_TICKS(PICTURE_LONG_PRESS_MS)) {
+                long_fired = true;
+                if (armed && s_worker) {
+                    /* Keep libc/logging off the small GPIO polling stack. */
+                    (void)__atomic_or_fetch(&s_pending, PENDING_LONG, __ATOMIC_ACQ_REL);
+                    xTaskNotifyGive(s_worker);
+                }
+            }
+        } else {
+            if (pressed) {
+                pressed = false;
+                if (armed && !long_fired && s_worker) {
+                    (void)__atomic_or_fetch(&s_pending, PENDING_SHORT, __ATOMIC_ACQ_REL);
+                    xTaskNotifyGive(s_worker);
+                }
+                armed = true;
+            } else {
+                armed = true;
+            }
         }
     }
 }
-/* The three demo pictures are linked into the app so a fresh device shows a
- * picture instead of the setup text. They are seeded once, only when no slot
- * holds a verified frame; a device that already has pictures is left alone. */
+/* One built-in frame so a device without a TF card still has a picture to
+ * switch to. Seeded into slot 0 only when every slot is empty; an upload or a
+ * TF import can replace it later. */
 extern const uint8_t _binary_pic0_bin_start[]
     asm("_binary_pic0_bin_start");
-extern const uint8_t _binary_pic1_bin_start[]
-    asm("_binary_pic1_bin_start");
-extern const uint8_t _binary_pic2_bin_start[]
-    asm("_binary_pic2_bin_start");
-static const uint8_t *const s_default_frames[CACHE_SLOTS] = {
-    _binary_pic0_bin_start,
-    _binary_pic1_bin_start,
-    _binary_pic2_bin_start,
-};
-static bool seed_default_slot(int index)
+static bool seed_slot_zero(void)
 {
-    const uint8_t *frame = s_default_frames[index];
+    const uint8_t *frame = _binary_pic0_bin_start;
     const uint32_t bytes = SCREEN_FRAME_BYTES;
     const size_t erase = CACHE_HEADER_BYTES + sector_size(bytes);
     if (erase > CACHE_SLOT_BYTES) return false;
-    if (esp_partition_erase_range(s_partition, slot_base(index), erase) != ESP_OK) return false;
-    if (esp_partition_write(s_partition, slot_data_base(index), frame, bytes) != ESP_OK) return false;
+    if (esp_partition_erase_range(s_partition, slot_base(0), erase) != ESP_OK) return false;
+    if (esp_partition_write(s_partition, slot_data_base(0), frame, bytes) != ESP_OK) return false;
     slot_header_t head = {
         .magic = SLOT_MAGIC, .version = SLOT_VERSION, .kind = SCREEN_CACHE_OTP6,
         .rotation = (uint8_t)screen_rotation_get(), .planes = 1,
         .bytes = bytes, .fnv = fnv1a(2166136261U, frame, bytes),
     };
     head.blank[0] = head.blank[1] = head.blank[2] = SCREEN_COLOR_WHITE;
-    if (esp_partition_write(s_partition, slot_base(index), &head, sizeof(head)) != ESP_OK) return false;
-    s_slots[index] = (image_slot_t){.valid = true, .kind = SCREEN_CACHE_OTP6,
+    if (esp_partition_write(s_partition, slot_base(0), &head, sizeof(head)) != ESP_OK) return false;
+    s_slots[0] = (image_slot_t){.valid = true, .kind = SCREEN_CACHE_OTP6,
         .rotation = head.rotation, .planes = 1, .bytes = bytes, .tail = sector_size(bytes)};
-    memcpy(s_slots[index].blank, head.blank, sizeof(s_slots[index].blank));
+    memcpy(s_slots[0].blank, head.blank, sizeof(s_slots[0].blank));
     return true;
 }
 
@@ -724,8 +831,12 @@ esp_err_t screen_rotation_init(void)
         unsigned valid = 0;
         for (int i = 0; i < CACHE_SLOTS; ++i) if (slot_load(i)) ++valid;
         if (valid == 0) {
-            for (int i = 0; i < CACHE_SLOTS; ++i) if (seed_default_slot(i)) ++valid;
-            if (valid) ESP_LOGI(TAG, "seeded %u default pictures", valid);
+            if (seed_slot_zero()) {
+                valid = 1;
+                ESP_LOGI(TAG, "seeded built-in picture into slot 0");
+            } else {
+                ESP_LOGW(TAG, "image cache empty and seeding failed");
+            }
         }
         const int saved = meta_load();
         if (saved >= 0 && s_slots[saved].valid) {

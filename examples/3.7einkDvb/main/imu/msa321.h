@@ -6,18 +6,22 @@
 #include "esp_err.h"
 
 /* Any-motion (active) threshold and duration, meant to be tuned in the field.
- * On the 4 g range one threshold LSB is 7.81 mg, so MSA321_ACTIVE_TH 0x14 is
- * 156 mg. The detector compares acceleration over a fixed 1 ms window and
+ * On the 4 g range one threshold LSB is 7.81 mg, so MSA321_ACTIVE_TH 0x20 is
+ * 250 mg. The detector compares acceleration over a fixed 1 ms window and
  * fires when the slope stays above the threshold for MSA321_ACTIVE_DUR + 1
- * consecutive windows (0x01 = 2 ms).
+ * consecutive windows (0x04 = 5 ms).
  *
- * Desk vibration waking the device: raise the threshold to 0x20..0x30.
- * Picking the device up does not wake it: lower the threshold towards 0x0C. */
+ * The wake itself is cheap now: app_main() only promotes it to an interactive
+ * session after imu_app_pickup_confirmed(), so the threshold can stay low
+ * enough for a pickup. A longer duration rejects the sharp single knocks that
+ * dominate a moving bag while a hand movement stays above threshold.
+ * Desk vibration waking the device: raise the threshold to 0x30..0x40.
+ * Picking the device up does not wake it: lower the threshold towards 0x14. */
 #ifndef MSA321_ACTIVE_TH
-#define MSA321_ACTIVE_TH 0x14
+#define MSA321_ACTIVE_TH 0x20
 #endif
 #ifndef MSA321_ACTIVE_DUR
-#define MSA321_ACTIVE_DUR 0x01
+#define MSA321_ACTIVE_DUR 0x04
 #endif
 
 typedef struct {

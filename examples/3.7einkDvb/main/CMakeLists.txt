@@ -12,6 +12,7 @@ idf_component_register(
         "screen_ui/screen_ui.c"
         "content/lunar.c"
         "content/content_page.c"
+        "content/cjk_font.c"
         "content/weather.c"
         "qrcode/qrcode.c"
         "tf_card/tf_card.c"
@@ -35,6 +36,7 @@ idf_component_register(
         "wifi_mgr"
         "power_mgr"
         "web_server"
+        "${CMAKE_CURRENT_BINARY_DIR}"
     PRIV_REQUIRES
         json
         mbedtls
@@ -57,7 +59,17 @@ idf_component_register(
         "web_server/www/index.html"
         "web_server/www/eink_pipeline.js"
         "web_server/www/vue.global.prod.js"
+        "content/cjk16.bin"
         "screen_driver/defaults/pic0.bin"
-        "screen_driver/defaults/pic1.bin"
-        "screen_driver/defaults/pic2.bin"
 )
+
+# RTC fallback timestamp: regenerated on every build so an incremental build
+# does not keep the date pcf8563.c was last compiled on.
+set(RTC_BUILD_STAMP "${CMAKE_CURRENT_BINARY_DIR}/rtc_build_stamp.h")
+add_custom_target(rtc_build_stamp
+    COMMAND ${CMAKE_COMMAND} -DOUT=${RTC_BUILD_STAMP}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/rtc/gen_build_stamp.cmake
+    BYPRODUCTS ${RTC_BUILD_STAMP}
+    COMMENT "Generating RTC build stamp"
+    VERBATIM)
+add_dependencies(${COMPONENT_LIB} rtc_build_stamp)
