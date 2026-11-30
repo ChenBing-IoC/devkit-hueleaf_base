@@ -191,10 +191,15 @@ static void screen_task(void *arg)
             } else {
                 ESP_LOGE(TAG, "PWRON toggle failed: %s", esp_err_to_name(err));
             }
-        } else if (events & SCREEN_EVENT_NETWORK) {
+        }
+        /* Handle every pending bit, not just the first: a wake that brings the
+         * link up while a button press is queued sets NETWORK and SHOW_PAGE
+         * together, and an else-if chain silently dropped the page request. */
+        if (events & SCREEN_EVENT_NETWORK) {
             show_network_page(s_force_setup);
             s_force_setup = false;
-        } else if (events & SCREEN_EVENT_CLOCK) {
+        }
+        if (events & SCREEN_EVENT_CLOCK) {
             /* SNTP corrected the clock after the page was drawn (a board
              * without an RTC cell boots on the firmware build time): refresh
              * only when the date/lunar/term fingerprint actually changed. */
@@ -208,16 +213,19 @@ static void screen_task(void *arg)
                 if (!content_page_show(true)) ESP_LOGI(TAG, "clock: page unchanged");
             }
             screen_rotation_unlock();
-        } else if (events & SCREEN_EVENT_SHOW_PAGE) {
+        }
+        if (events & SCREEN_EVENT_SHOW_PAGE) {
             show_content_page(true);
         }
     }
 }
 
-/* Long press on the side button: refresh stale weather first (one attempt,
- * short budget, only when the STA link is up), then draw the page once. The
- * caller is the screen task; the rotation lock is taken only around the page
- * draw, never across the network call. */
+/* Long press on the side button: draw the page from the cache at once, then
+ * refresh stale weather (one attempt, short budget, only when the STA link is
+ * up) and redraw only when the page text actually changed. Drawing first keeps
+ * the button responsive: a TLS attempt against an unreachable host used to sit
+ * in front of the panel refresh for its whole timeout. The caller is the screen
+ * task; the rotation lock is taken only around the panel draws. */
 static void request_content_page(void)
 {
     if (s_screen_task) xTaskNotify(s_screen_task, SCREEN_EVENT_SHOW_PAGE, eSetBits);
@@ -225,21 +233,6 @@ static void request_content_page(void)
 
 static void show_content_page(bool refresh_weather)
 {
-    if (refresh_weather) {
-        weather_config_t cfg;
-        weather_cache_t cache;
-        weather_config_get(&cfg);
-        weather_cache_get(&cache);
-        const int age = (cfg.enabled && cache.has_data) ? weather_age_seconds(&cache) : -1;
-        if (cfg.enabled && wifi_mgr_is_sta_up() &&
-            (age < 0 || age > PAGE_WEATHER_MAX_AGE_S)) {
-            if (weather_fetch_once(6000) == ESP_OK) {
-                screen_rotation_lock();
-                weather_publish_page();
-                screen_rotation_unlock();
-            }
-        }
-    }
     for (;;) {
         while (web_server_screen_busy()) vTaskDelay(pdMS_TO_TICKS(25));
         screen_rotation_lock();
@@ -250,6 +243,27 @@ static void show_content_page(bool refresh_weather)
         if (!content_page_redraw(true)) ESP_LOGW(TAG, "content page request failed");
     }
     screen_rotation_unlock();
+
+    if (!refresh_weather) return;
+    weather_config_t cfg;
+    weather_cache_t cache;
+    weather_config_get(&cfg);
+    weather_cache_get(&cache);
+    const int age = (cfg.enabled && cache.has_data) ? weather_age_seconds(&cache) : -1;
+    if (!cfg.enabled || !wifi_mgr_is_sta_up() ||
+        (age >= 0 && age <= PAGE_WEATHER_MAX_AGE_S)) {
+        return;
+    }
+    if (weather_fetch_once(6000) == ESP_OK) {
+        screen_rotation_lock();
+        weather_publish_page();
+        /* Fingerprint-gated: no second 20 s refresh when the text is the same. */
+        const bool redrawn = !screen_rotation_hidden() &&
+                             screen_rotation_shows_content() &&
+                             content_page_show(true);
+        screen_rotation_unlock();
+        ESP_LOGI(TAG, "weather page %s", redrawn ? "refreshed" : "unchanged");
+    }
 }
 
 /* Boot sequence: sync the clock first, then request the first page, then (if
@@ -294,6 +308,12 @@ static void boot_sync_task(void *arg)
     /* Draw now: with a working SNTP the date is already correct, and waiting
      * for the weather round trip would delay the panel on every boot. */
     request_boot_page();
+    /* When the page timeout drew before the link came up, the glass still
+     * carries the build date. Correct it here even if the weather fetch below
+     * fails: the handler redraws only when the fingerprint changed. */
+    if (synced && s_screen_task) {
+        xTaskNotify(s_screen_task, SCREEN_EVENT_CLOCK, eSetBits);
+    }
 
     if (cfg.enabled && synced && stale) {
         const esp_err_t err = weather_fetch(WEATHER_FETCH_TIMEOUT_MS);

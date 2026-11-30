@@ -279,6 +279,10 @@ esp_err_t pcf8563_init(void)
     ESP_RETURN_ON_ERROR(rtc_write_u8(REG_CTRL2, 0x00), TAG, "ctrl2");
     s_inited = true;
 
+    /* 没有纽扣电池时，掉电后的第一次上电会用这个时间兜底；先打出来，
+     * 免得把“镜像构建时的日期”误当成 RTC 走时。 */
+    ESP_LOGI(TAG, "fallback build stamp %s", RTC_BUILD_STAMP);
+
     /* RTC 由自己的纽扣电池供电，跨深睡和掉电都在走：只有在从未设置过
      * （VL 置位）或读数明显不合理时才用编译时间兜底，否则保留原值。 */
     uint8_t raw[7] = {0};

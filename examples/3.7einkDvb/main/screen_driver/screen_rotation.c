@@ -716,7 +716,12 @@ static void picture_worker(void *arg)
                 /* Long press wins over any queued short press. Already on the
                  * page: skip the refresh (and the weather round trip). */
                 what = "info page";
-                if (screen_rotation_shows_content()) {
+                /* Both markers must agree: a failed picture replay leaves
+                 * s_content_current set while the glass shows the picture, and
+                 * the shortcut would swallow the long press instead of
+                 * bringing the page back. */
+                if (screen_rotation_shows_content() &&
+                    screen_rotation_last_page() == SCREEN_PAGE_CONTENT) {
                     err = ESP_OK;
                 } else if (s_page_request) {
                     /* Main refreshes stale weather, then redraws the page. The
