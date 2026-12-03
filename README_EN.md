@@ -104,7 +104,7 @@ The factory firmware is built from this example and supports:
 | :--- | :--- |
 | Display | Upload and refresh images, clear and restore the screen; BOOT button rotates the picture by 90°, Power button single press toggles a full white screen |
 | Refresh modes | Six-color dithering, black-and-white dithering |
-| Network | Hotspot (AP) provisioning and router (STA) connection; dual-band 2.4 GHz / 5 GHz Wi-Fi 6 |
+| Network | Hotspot (AP) provisioning and router (STA) connection; up to 4 saved networks tried in order; dual-band 2.4 GHz / 5 GHz Wi-Fi 6 |
 | Charging | AXP2101 fuel gauge with battery capacity self-learning; set the battery's rated capacity to adjust charging current at 0.2C / 0.5C / 1C, up to 1000 mA |
 | Power on / off | Hold Power for 0.5 s to power on, 4 s to power off |
 | Low power | Closes the hotspot, turns the radio off and enters light sleep after 2 minutes without network activity; a Power press wakes it and reopens the hotspot; powers itself off after 30 minutes in low power (skipped while USB powered) |
@@ -140,7 +140,20 @@ idf.py build flash monitor
 4. In the Network tab, tap Scan Wi-Fi, choose a network, enter the password and connect.
 5. Once connected, the hotspot turns off and the screen refreshes with a **Scan to upload** QR code.
 
-Wi-Fi credentials are saved on the device and used automatically on next boot. If it can't connect within 12 seconds, the setup hotspot opens again.
+Wi-Fi credentials are saved on the device and used automatically on next boot. If it can't connect within 12 seconds (scan included), the setup hotspot opens again.
+
+**Multiple networks (the device moves around).** Up to **4** STA networks are stored, in priority order (a new network is appended; re-connecting an already saved one only updates its password and keeps its position). The Network tab lists the saved networks in try order and lets you delete one.
+
+On every boot, low-power resume and scheduled maintenance wake the device scans once and only joins a saved network that is **actually in range**:
+
+- one or more in range: connect to the first in stored order; if the handshake fails (for example a stale password) the next one seen by the same scan is tried;
+- none in range: **no connection is attempted** — an interactive boot opens the setup hotspot, a maintenance wake goes straight back to sleep;
+- arriving somewhere new, the setup hotspot still opens so the phone can provision it; the old networks stay in the list.
+
+The limit of 4 is deliberate: the list lives in one NVS blob, so adding a new network to a full list is refused and the page asks you to delete one first.
+
+> [!NOTE]
+> A hidden SSID never shows up in the scan, so the automatic flow cannot select it (that is the price of "confirm it is in range first"). Use a visible SSID, or connect manually from the web page when needed.
 
 The hotspot does not stay open forever: **with no client connected, or 2 minutes after the last web request, it closes and the device enters low power** (see "Low power" below). Press the Power button once to wake it up and reopen the hotspot. While a phone is still associated with the hotspot the device stays awake, and the 2-minute countdown restarts when that phone disconnects.
 
@@ -153,7 +166,7 @@ Switch your phone back to the Wi-Fi network you just configured, then scan the *
 
 | Tab | Features |
 | :--- | :--- |
-| Network | Connection status and device address; scan and connect to Wi-Fi |
+| Network | Connection status and device address; scan and connect to Wi-Fi; list and delete saved networks |
 | Text | Enter text, choose background color, text color and font size, then send to the screen |
 | Image | Load an image (drag and drop or paste supported), adjust it and send with six-color dithering; clear the screen |
 | Settings | Enter the battery's rated capacity (mAh) and choose trickle / normal / fast charging |
@@ -195,7 +208,7 @@ On battery, Wi-Fi and screen refreshes dominate the power budget, so the firmwar
 | Off | 30 minutes in low power with no USB power | AXP2101 software shutdown (same as holding Power for 4 s); hold Power for 0.5 s to power on again |
 
 - Any request (`index.html`, `/api/status` polling, image uploads) restarts the 2-minute countdown; a phone that stays associated keeps the device awake.
-- A single Power press in low power reopens the network: the setup hotspot when no credentials are saved, otherwise the device first tries the configured router. The 2-minute countdown starts again.
+- A single Power press in low power reopens the network: the setup hotspot when no credentials are saved, otherwise the device scans once and tries a saved network that is in range. The 2-minute countdown starts again.
 - **An uploaded picture is never overwritten**: while the panel shows picture content, entering low power and waking up leave the panel untouched. Only the firmware pages (setup text / QR code, or a cleared screen) are swapped for **LOW POWER / Press POWER key** and restored to **ready to setup / Scan to upload** after wake-up.
 - The e-paper image is retained in low power and after shutdown; the web page needs a refresh once the hotspot is back.
 - While charging (USB power) the device still closes the hotspot to save power, but the automatic shutdown is skipped.

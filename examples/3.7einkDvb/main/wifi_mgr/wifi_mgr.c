@@ -1,12 +1,14 @@
 #include "wifi_mgr.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -18,13 +20,42 @@
 
 static const char *TAG = "wifi";
 
-#define NVS_NS          "wifi_cfg"
-#define NVS_KEY_SSID    "ssid"
-#define NVS_KEY_PASS    "pass"
-#define GOT_IP_BIT      BIT0
-#define STA_FAIL_BIT    BIT1
-#define BOOT_WAIT_MS    12000
-#define SCAN_MAX        24
+#define NVS_NS            "wifi_cfg"
+/* Keys of the single-network format used before the list existed; still
+ * written next to the blob so a downgrade keeps its one saved network. */
+#define NVS_KEY_SSID      "ssid"
+#define NVS_KEY_PASS      "pass"
+#define NVS_KEY_LIST      "sta_list"
+#define STA_LIST_VERSION  1
+#define GOT_IP_BIT        BIT0
+#define STA_FAIL_BIT      BIT1
+#define BOOT_WAIT_MS      12000
+#define SCAN_MAX          32
+/* Three attempts per network, then the next saved one that the same scan saw: a
+ * stale password must not block a network that would work. */
+#define STA_RETRY_PER_CAND 3
+
+/* A probe response normally arrives within a few milliseconds; the short dwell
+ * keeps a full dual-band scan well inside the boot / maintenance budget while
+ * still leaving margin in crowded air. DFS channels can only be scanned
+ * passively, so they get a beacon-sized dwell of their own. */
+#define SCAN_ACTIVE_MIN_MS 30
+#define SCAN_ACTIVE_MAX_MS 60
+#define SCAN_PASSIVE_MS    120
+
+typedef struct {
+    char ssid[33];
+    char pass[65];
+} sta_cred_t;
+
+/* One blob for the whole list: editing a profile can never leave a half
+ * updated SSID/password pair behind. 494 bytes, well below the NVS limit. */
+typedef struct {
+    uint8_t version;
+    uint8_t count;
+    uint8_t reserved[2];
+    sta_cred_t ap[WIFI_MAX_SAVED];
+} sta_list_t;
 
 static EventGroupHandle_t s_events;
 static SemaphoreHandle_t s_lock;
@@ -36,9 +67,15 @@ static volatile bool s_ap_up;
 static volatile bool s_suspended;
 static volatile int s_ap_clients;
 static char s_sta_ip[16];
+static sta_list_t s_list;
+/* Network the STA is connecting to / connected to right now. */
 static char s_ssid[33];
 static char s_pass[65];
 static int s_retry;
+/* Saved entries that the last presence scan found, in stored order. */
+static int s_cand[WIFI_MAX_SAVED];
+static int s_cand_count;
+static int s_cand_pos;
 static esp_netif_t *s_mdns_netif;
 /* A maintenance wake connects STA only: no SoftAP, no mDNS. */
 static volatile bool s_maintenance;
@@ -57,32 +94,97 @@ static void unlock(void)
     }
 }
 
-static void load_creds(void)
+static void cred_copy(char *dst, size_t len, const char *src)
 {
-    nvs_handle_t nvs;
-    s_ssid[0] = 0;
-    s_pass[0] = 0;
-    if (nvs_open(NVS_NS, NVS_READONLY, &nvs) != ESP_OK) {
-        return;
-    }
-    size_t ssid_len = sizeof(s_ssid);
-    size_t pass_len = sizeof(s_pass);
-    (void)nvs_get_str(nvs, NVS_KEY_SSID, s_ssid, &ssid_len);
-    (void)nvs_get_str(nvs, NVS_KEY_PASS, s_pass, &pass_len);
-    nvs_close(nvs);
+    strncpy(dst, src ? src : "", len - 1);
+    dst[len - 1] = 0;
 }
 
-static void save_creds(const char *ssid, const char *pass)
+/* Write the whole list plus the legacy slot-0 keys. Called only when a network
+ * is added, changed or forgotten, so the extra keys cost nothing in normal
+ * operation. */
+static esp_err_t saved_write(void)
 {
     nvs_handle_t nvs;
+    s_list.version = STA_LIST_VERSION;
     if (nvs_open(NVS_NS, NVS_READWRITE, &nvs) != ESP_OK) {
         ESP_LOGW(TAG, "nvs open failed");
+        return ESP_FAIL;
+    }
+    esp_err_t err = nvs_set_blob(nvs, NVS_KEY_LIST, &s_list, sizeof(s_list));
+    if (err == ESP_OK) {
+        err = nvs_set_str(nvs, NVS_KEY_SSID, s_list.count ? s_list.ap[0].ssid : "");
+    }
+    if (err == ESP_OK) {
+        err = nvs_set_str(nvs, NVS_KEY_PASS, s_list.count ? s_list.ap[0].pass : "");
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(nvs);
+    }
+    nvs_close(nvs);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "saving network list: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+static void load_list(void)
+{
+    nvs_handle_t nvs;
+    memset(&s_list, 0, sizeof(s_list));
+    if (nvs_open(NVS_NS, NVS_READONLY, &nvs) != ESP_OK) {
+        s_list.version = STA_LIST_VERSION;
         return;
     }
-    (void)nvs_set_str(nvs, NVS_KEY_SSID, ssid ? ssid : "");
-    (void)nvs_set_str(nvs, NVS_KEY_PASS, pass ? pass : "");
-    (void)nvs_commit(nvs);
+
+    size_t len = sizeof(s_list);
+    const esp_err_t err = nvs_get_blob(nvs, NVS_KEY_LIST, &s_list, &len);
+    if (err != ESP_OK || len != sizeof(s_list) || s_list.version != STA_LIST_VERSION ||
+        s_list.count > WIFI_MAX_SAVED) {
+        if (err == ESP_OK) {
+            ESP_LOGW(TAG, "saved network list rejected (len=%u count=%u)",
+                     (unsigned)len, (unsigned)s_list.count);
+        }
+        memset(&s_list, 0, sizeof(s_list));
+    }
+
+    bool migrated = false;
+    if (s_list.count == 0 && err != ESP_OK) {
+        /* First boot after the upgrade: adopt the single saved network. */
+        char ssid[33] = { 0 };
+        char pass[65] = { 0 };
+        size_t ssid_len = sizeof(ssid);
+        size_t pass_len = sizeof(pass);
+        if (nvs_get_str(nvs, NVS_KEY_SSID, ssid, &ssid_len) == ESP_OK && ssid[0]) {
+            (void)nvs_get_str(nvs, NVS_KEY_PASS, pass, &pass_len);
+            cred_copy(s_list.ap[0].ssid, sizeof(s_list.ap[0].ssid), ssid);
+            cred_copy(s_list.ap[0].pass, sizeof(s_list.ap[0].pass), pass);
+            s_list.count = 1;
+            migrated = true;
+            ESP_LOGI(TAG, "adopted saved SSID \"%s\" into the network list", ssid);
+        }
+    }
     nvs_close(nvs);
+
+    s_list.version = STA_LIST_VERSION;
+    /* NVS makes no promise that a blob holds terminated strings. */
+    for (int i = 0; i < s_list.count; i++) {
+        s_list.ap[i].ssid[sizeof(s_list.ap[i].ssid) - 1] = 0;
+        s_list.ap[i].pass[sizeof(s_list.ap[i].pass) - 1] = 0;
+    }
+    if (migrated) {
+        (void)saved_write();
+    }
+}
+
+static int saved_find(const char *ssid)
+{
+    for (int i = 0; i < s_list.count; i++) {
+        if (strcmp(s_list.ap[i].ssid, ssid) == 0) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 static void apply_radio(void)
@@ -172,6 +274,99 @@ static esp_err_t config_sta(const char *ssid, const char *pass)
     return esp_wifi_set_config(WIFI_IF_STA, &sta);
 }
 
+/* Point the STA at the candidate at s_cand_pos and start connecting. */
+static esp_err_t connect_candidate(void)
+{
+    if (s_cand_pos < 0 || s_cand_pos >= s_cand_count) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    const sta_cred_t *cred = &s_list.ap[s_cand[s_cand_pos]];
+    cred_copy(s_ssid, sizeof(s_ssid), cred->ssid);
+    cred_copy(s_pass, sizeof(s_pass), cred->pass);
+    s_retry = 0;
+    const esp_err_t err = config_sta(s_ssid, s_pass);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return esp_wifi_connect();
+}
+
+/* Another network from the same scan: worth trying when the preferred one
+ * refuses the handshake, for example because its password went stale. */
+static bool next_candidate(void)
+{
+    while (s_cand_pos + 1 < s_cand_count) {
+        s_cand_pos++;
+        if (connect_candidate() == ESP_OK) {
+            ESP_LOGW(TAG, "trying next saved network \"%s\"", s_ssid);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* One active scan, then keep the saved entries that were seen, in stored
+ * order. Nothing else is connected at this point, so the radio is free to
+ * sweep both bands. Records live on the heap because begin_network() runs on
+ * the small app_main task stack. */
+static int scan_present(void)
+{
+    wifi_scan_config_t scan = {
+        .show_hidden = false,
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
+        .scan_time.active = { .min = SCAN_ACTIVE_MIN_MS, .max = SCAN_ACTIVE_MAX_MS },
+        .scan_time.passive = SCAN_PASSIVE_MS,
+    };
+
+    s_cand_count = 0;
+    s_cand_pos = 0;
+
+    esp_err_t err = esp_wifi_scan_start(&scan, true);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "presence scan: %s, try the first saved network", esp_err_to_name(err));
+        s_cand[0] = 0;
+        s_cand_count = 1;
+        return 1;
+    }
+
+    uint16_t found = 0;
+    if (esp_wifi_scan_get_ap_num(&found) != ESP_OK || found == 0) {
+        return 0;
+    }
+    if (found > SCAN_MAX) {
+        found = SCAN_MAX;
+    }
+    wifi_ap_record_t *rec = malloc((size_t)found * sizeof(*rec));
+    if (rec == NULL) {
+        ESP_LOGW(TAG, "no memory for %u scan records, try the first saved network",
+                 (unsigned)found);
+        s_cand[0] = 0;
+        s_cand_count = 1;
+        return 1;
+    }
+    uint16_t got = found;
+    if (esp_wifi_scan_get_ap_records(&got, rec) != ESP_OK) {
+        free(rec);
+        ESP_LOGW(TAG, "reading scan records failed, try the first saved network");
+        s_cand[0] = 0;
+        s_cand_count = 1;
+        return 1;
+    }
+
+    for (int i = 0; i < s_list.count; i++) {
+        for (uint16_t j = 0; j < got; j++) {
+            char ssid[33] = { 0 };
+            memcpy(ssid, rec[j].ssid, sizeof(rec[j].ssid));
+            if (strcmp(ssid, s_list.ap[i].ssid) == 0) {
+                s_cand[s_cand_count++] = i;
+                break;
+            }
+        }
+    }
+    free(rec);
+    return s_cand_count;
+}
+
 static esp_err_t start_apsta(void)
 {
     esp_err_t err = esp_wifi_set_mode(WIFI_MODE_APSTA);
@@ -238,7 +433,6 @@ static void on_got_ip(const char *ip)
     s_ap_clients = 0;
     s_retry = 0;
     unlock();
-    save_creds(s_ssid, s_pass);
     stop_ap_keep_sta();
     if (s_events) {
         xEventGroupSetBits(s_events, GOT_IP_BIT);
@@ -264,10 +458,12 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         }
         s_sta_up = false;
         s_sta_ip[0] = 0;
-        if (s_ssid[0] && s_retry < 6) {
+        if (s_ssid[0] && s_retry < STA_RETRY_PER_CAND) {
             s_retry++;
             ESP_LOGW(TAG, "STA retry %d", s_retry);
             (void)esp_wifi_connect();
+        } else if (s_cand_count > 0 && next_candidate()) {
+            /* switched to the next saved network seen by the same scan */
         } else if (s_events) {
             xEventGroupSetBits(s_events, STA_FAIL_BIT);
         }
@@ -293,32 +489,72 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     }
 }
 
-/* Open Wi-Fi as configured: saved STA first, then the provisioning SoftAP. */
-static esp_err_t begin_network(uint32_t wait_ms)
+/* Bring the STA up, look at which saved networks are in range and try them in
+ * stored order. ESP_ERR_NOT_FOUND means there is nothing to join (no saved
+ * network, or none visible). The caller decides what to do next: the normal
+ * boot opens the provisioning AP, a maintenance wake goes back to sleep. */
+static esp_err_t start_sta_saved(uint32_t wait_ms)
 {
-    esp_err_t err;
+    const int64_t started_us = esp_timer_get_time();
 
     xEventGroupClearBits(s_events, GOT_IP_BIT | STA_FAIL_BIT);
     s_retry = 0;
-    if (s_ssid[0]) {
-        ESP_LOGI(TAG, "saved SSID \"%s\", try STA", s_ssid);
-        err = esp_wifi_set_mode(WIFI_MODE_STA);
-        if (err != ESP_OK) return err;
-        err = config_sta(s_ssid, s_pass);
-        if (err != ESP_OK) return err;
-        err = esp_wifi_start();
-        if (err != ESP_OK && err != ESP_ERR_WIFI_CONN) return err;
-        apply_radio();
-        EventBits_t bits = xEventGroupWaitBits(s_events, GOT_IP_BIT | STA_FAIL_BIT,
-                                               pdFALSE, pdFALSE, pdMS_TO_TICKS(wait_ms));
-        if (bits & GOT_IP_BIT) {
-            return ESP_OK;
-        }
-        ESP_LOGW(TAG, "STA timeout, fall back to provision AP");
-        xEventGroupClearBits(s_events, GOT_IP_BIT | STA_FAIL_BIT);
-        s_retry = 0;
+    s_cand_count = 0;
+    s_cand_pos = 0;
+    s_ssid[0] = 0;
+    s_pass[0] = 0;
+
+    if (s_list.count == 0) {
+        return ESP_ERR_NOT_FOUND;
     }
 
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) return err;
+    err = esp_wifi_start();
+    if (err != ESP_OK && err != ESP_ERR_WIFI_CONN) return err;
+    apply_radio();
+
+    if (scan_present() == 0) {
+        ESP_LOGI(TAG, "none of the %u saved networks is in range", (unsigned)s_list.count);
+        return ESP_ERR_NOT_FOUND;
+    }
+    ESP_LOGI(TAG, "%d of %u saved networks in range, try \"%s\"", s_cand_count,
+             (unsigned)s_list.count, s_list.ap[s_cand[0]].ssid);
+
+    err = connect_candidate();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "connect: %s", esp_err_to_name(err));
+        return err;
+    }
+    /* The scan is part of the caller's budget, not an extra cost on top. */
+    const int64_t used_ms = (esp_timer_get_time() - started_us) / 1000;
+    const uint32_t left_ms = used_ms >= (int64_t)wait_ms ? 0 : (uint32_t)(wait_ms - used_ms);
+    const EventBits_t bits = xEventGroupWaitBits(s_events, GOT_IP_BIT | STA_FAIL_BIT,
+                                                 pdFALSE, pdFALSE, pdMS_TO_TICKS(left_ms));
+    return (bits & GOT_IP_BIT) ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+/* Open Wi-Fi as configured: a saved network first, then the provisioning AP. */
+static esp_err_t begin_network(uint32_t wait_ms)
+{
+    const esp_err_t sta_err = start_sta_saved(wait_ms);
+    if (sta_err == ESP_OK) {
+        return ESP_OK;
+    }
+    if (sta_err == ESP_ERR_NOT_FOUND) {
+        ESP_LOGI(TAG, "no saved network to join, provisioning AP only");
+    } else {
+        ESP_LOGW(TAG, "STA not established (%s), fall back to provision AP",
+                 esp_err_to_name(sta_err));
+    }
+
+    /* Stop first: the AP restart then starts from a clean driver state. */
+    (void)esp_wifi_stop();
+    lock();
+    s_cand_count = 0;
+    s_sta_up = false;
+    s_sta_ip[0] = 0;
+    unlock();
     return start_apsta();
 }
 
@@ -344,7 +580,7 @@ static esp_err_t init_common(void)
         return ESP_ERR_NO_MEM;
     }
 
-    load_creds();
+    load_list();
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     s_ap_netif = esp_netif_create_default_wifi_ap();
@@ -374,41 +610,26 @@ esp_err_t wifi_mgr_start(void)
 esp_err_t wifi_mgr_sta_start(uint32_t timeout_ms)
 {
     ESP_RETURN_ON_ERROR(init_common(), TAG, "wifi init");
-    if (!s_ssid[0]) {
+    if (s_list.count == 0) {
         return ESP_ERR_NOT_FOUND;
     }
-    ESP_LOGI(TAG, "maintenance STA \"%s\", %u ms cap", s_ssid, (unsigned)timeout_ms);
-    xEventGroupClearBits(s_events, GOT_IP_BIT | STA_FAIL_BIT);
-    s_retry = 0;
+    ESP_LOGI(TAG, "maintenance STA, %u saved networks, %u ms cap",
+             (unsigned)s_list.count, (unsigned)timeout_ms);
     s_maintenance = true;
-    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
-    if (err != ESP_OK) {
-        s_maintenance = false;
-        return err;
-    }
-    err = config_sta(s_ssid, s_pass);
-    if (err != ESP_OK) {
-        s_maintenance = false;
-        return err;
-    }
-    err = esp_wifi_start();
-    if (err != ESP_OK && err != ESP_ERR_WIFI_CONN) {
-        s_maintenance = false;
-        return err;
-    }
-    apply_radio();
-    EventBits_t bits = xEventGroupWaitBits(s_events, GOT_IP_BIT | STA_FAIL_BIT,
-                                           pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
+    const esp_err_t err = start_sta_saved(timeout_ms);
     s_maintenance = false;
-    if (bits & GOT_IP_BIT) {
+    if (err == ESP_OK) {
         return ESP_OK;
     }
-    /* No AP fallback: a scheduled wake that cannot reach the router just goes
+    /* No AP fallback: a scheduled wake that cannot reach a router just goes
      * back to sleep with the radio off. */
     (void)esp_wifi_stop();
+    lock();
+    s_cand_count = 0;
     s_sta_up = false;
     s_sta_ip[0] = 0;
-    return ESP_ERR_TIMEOUT;
+    unlock();
+    return err;
 }
 
 esp_err_t wifi_mgr_suspend(void)
@@ -590,17 +811,37 @@ esp_err_t wifi_mgr_scan_json(char *buf, size_t len)
 
 esp_err_t wifi_mgr_connect(const char *ssid, const char *password)
 {
-    if (ssid == NULL || ssid[0] == 0) {
+    if (ssid == NULL || ssid[0] == 0 || strlen(ssid) > 32) {
         return ESP_ERR_INVALID_ARG;
     }
+    if (password && strlen(password) > 64) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const char *pass = password ? password : "";
+
+    /* Remember the network before connecting: a failed first attempt must not
+     * lose the credentials the user just typed. Updating an existing SSID keeps
+     * its position, so the stored order stays the try order. */
     lock();
-    strncpy(s_ssid, ssid, sizeof(s_ssid) - 1);
-    s_ssid[sizeof(s_ssid) - 1] = 0;
-    strncpy(s_pass, password ? password : "", sizeof(s_pass) - 1);
-    s_pass[sizeof(s_pass) - 1] = 0;
+    int idx = saved_find(ssid);
+    if (idx < 0) {
+        if (s_list.count >= WIFI_MAX_SAVED) {
+            unlock();
+            ESP_LOGW(TAG, "network list full (%d)", WIFI_MAX_SAVED);
+            return ESP_ERR_NO_MEM;
+        }
+        idx = s_list.count++;
+    }
+    cred_copy(s_list.ap[idx].ssid, sizeof(s_list.ap[idx].ssid), ssid);
+    cred_copy(s_list.ap[idx].pass, sizeof(s_list.ap[idx].pass), pass);
+    cred_copy(s_ssid, sizeof(s_ssid), ssid);
+    cred_copy(s_pass, sizeof(s_pass), pass);
     s_sta_up = false;
     s_retry = 0;
+    s_cand_count = 0;
+    s_cand_pos = 0;
     unlock();
+    (void)saved_write();
 
     if (!s_ap_up) {
         esp_err_t start_err = start_apsta();
@@ -617,11 +858,61 @@ esp_err_t wifi_mgr_connect(const char *ssid, const char *password)
 
 esp_err_t wifi_mgr_clear_creds(void)
 {
+    lock();
+    memset(&s_list, 0, sizeof(s_list));
     s_ssid[0] = 0;
     s_pass[0] = 0;
     s_sta_up = false;
-    save_creds("", "");
+    s_cand_count = 0;
+    s_cand_pos = 0;
+    unlock();
+    (void)saved_write();
     return start_apsta();
+}
+
+int wifi_mgr_saved_count(void)
+{
+    lock();
+    const int count = s_list.count;
+    unlock();
+    return count;
+}
+
+esp_err_t wifi_mgr_saved_ssid(int index, char *buf, size_t len)
+{
+    if (buf == NULL || len == 0 || index < 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    lock();
+    if (index >= s_list.count) {
+        unlock();
+        return ESP_ERR_NOT_FOUND;
+    }
+    strncpy(buf, s_list.ap[index].ssid, len - 1);
+    buf[len - 1] = 0;
+    unlock();
+    return ESP_OK;
+}
+
+esp_err_t wifi_mgr_forget(const char *ssid)
+{
+    if (ssid == NULL || ssid[0] == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    lock();
+    const int idx = saved_find(ssid);
+    if (idx < 0) {
+        unlock();
+        return ESP_ERR_NOT_FOUND;
+    }
+    memmove(&s_list.ap[idx], &s_list.ap[idx + 1],
+            (size_t)(s_list.count - idx - 1) * sizeof(sta_cred_t));
+    s_list.count--;
+    memset(&s_list.ap[s_list.count], 0, sizeof(sta_cred_t));
+    unlock();
+    (void)saved_write();
+    ESP_LOGI(TAG, "forgot network \"%s\"", ssid);
+    return ESP_OK;
 }
 
 void wifi_mgr_set_ready_cb(wifi_mgr_ready_cb_t cb)

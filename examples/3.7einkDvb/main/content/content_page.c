@@ -51,7 +51,9 @@ typedef struct {
  * Empty detail and forecast select the single-line placeholder. */
 static char s_weather_main[CONTENT_WEATHER_MAIN_MAX + 1] = "天气 --";
 static char s_weather_detail[CONTENT_WEATHER_DETAIL_MAX + 1];
-static char s_weather_forecast[CONTENT_WEATHER_FORECAST_MAX + 1];
+static content_forecast_day_t s_forecast[CONTENT_FORECAST_DAYS];
+static int s_forecast_count;
+static content_weather_icon_t s_weather_icon;
 static volatile bool s_refreshed;
 
 /* Strings shown by the current draw, independent of layout. */
@@ -64,7 +66,9 @@ typedef struct {
     char term[24];                                  /* "小雪 11/22起" */
     char weather[CONTENT_WEATHER_MAIN_MAX + 1];
     char weather_detail[CONTENT_WEATHER_DETAIL_MAX + 1];
-    char weather_forecast[CONTENT_WEATHER_FORECAST_MAX + 1];
+    content_weather_icon_t weather_icon;
+    content_forecast_day_t forecast[CONTENT_FORECAST_DAYS];
+    int forecast_count;
     char clock[20];                                 /* "14:20 更新" */
     char ap[48];                                    /* provisioning line, AP mode */
     char countdown[48];
@@ -84,6 +88,7 @@ static content_snapshot_t s_snap;
 /* Layout in the rotated logical space; the stream maps panel pixels into it. */
 typedef struct {
     int ui_w, ui_h, margin;
+    bool compact;    /* flat landscape rotation: text-only forecast line */
     int date_x, date_y;
     int weekday_x, weekday_y;
     int year_x, year_y;
@@ -93,16 +98,30 @@ typedef struct {
     int box_x0, box_y0, box_x1, box_y1;
     int weather_x, weather_y;
     int weather_scale;   /* 48 px normally, 32/16 px for long Amap conditions */
+    content_weather_icon_t icon;
+    int icon_x, icon_y, icon_size;   /* 0 = no glyph this draw */
     int detail_x, detail_y;
-    int forecast_x, forecast_y;
-    int updated_x, updated_y;
+    int forecast_x, forecast_y;        /* compact: one text line */
+    /* Portrait: three columns (day label, glyph, high above low). */
+    text_run_t fc_label[CONTENT_FORECAST_DAYS];
+    text_run_t fc_high[CONTENT_FORECAST_DAYS];
+    text_run_t fc_low[CONTENT_FORECAST_DAYS];
+    int fc_label_x[CONTENT_FORECAST_DAYS];
+    int fc_high_x[CONTENT_FORECAST_DAYS];
+    int fc_low_x[CONTENT_FORECAST_DAYS];
+    int fc_icon_x[CONTENT_FORECAST_DAYS];
+    content_weather_icon_t fc_icon[CONTENT_FORECAST_DAYS];
+    int fc_label_y, fc_icon_y, fc_high_y, fc_low_y;
+    int fc_icon_size;
+    int footer_x, footer_y;            /* detail · clock, one small line */
+    int updated_x, updated_y;          /* compact: clock on its own line */
     int count_x, count_y;
-    int note_x, note_y[CONTENT_NOTE_LINES];
+    int note_x[CONTENT_NOTE_LINES], note_y[CONTENT_NOTE_LINES];
     int status_x, status_y;
     int ap_x, ap_y;
     int charge_x, charge_y;
     text_run_t date, weekday, year, lunar, sep, term;
-    text_run_t weather, detail, forecast, updated;
+    text_run_t weather, detail, forecast, footer, updated;
     text_run_t count, note[CONTENT_NOTE_LINES], status, ap, charge;
 } page_layout_t;
 
@@ -339,30 +358,57 @@ esp_err_t content_config_set(const content_config_t *cfg)
     return err;
 }
 
+/* Keeps a forecast temperature inside the range the card can draw. */
+static int8_t weather_temp_clamp(int value)
+{
+    if (value < -60) value = -60;
+    if (value > 60) value = 60;
+    return (int8_t)value;
+}
+
 void content_page_set_weather_lines(const char *main_line, const char *detail_line,
-                                    const char *forecast_line)
+                                    const content_forecast_day_t *forecast,
+                                    int forecast_count,
+                                    content_weather_icon_t icon)
 {
     char main_text[CONTENT_WEATHER_MAIN_MAX + 1];
     char detail_text[CONTENT_WEATHER_DETAIL_MAX + 1];
-    char forecast_text[CONTENT_WEATHER_FORECAST_MAX + 1];
     copy_utf8(main_text, sizeof(main_text), main_line);
     copy_utf8(detail_text, sizeof(detail_text), detail_line);
-    copy_utf8(forecast_text, sizeof(forecast_text), forecast_line);
+
+    if (forecast_count < 0) forecast_count = 0;
+    if (forecast_count > CONTENT_FORECAST_DAYS) forecast_count = CONTENT_FORECAST_DAYS;
 
     if (main_text[0] == '\0') {
         copy_text(s_weather_main, sizeof(s_weather_main), "天气 --");
         s_weather_detail[0] = '\0';
-        s_weather_forecast[0] = '\0';
+        s_forecast_count = 0;
+        s_weather_icon = CONTENT_WEATHER_ICON_NONE;
         return;
     }
     copy_text(s_weather_main, sizeof(s_weather_main), main_text);
     copy_text(s_weather_detail, sizeof(s_weather_detail), detail_text);
-    copy_text(s_weather_forecast, sizeof(s_weather_forecast), forecast_text);
+    s_forecast_count = 0;
+    for (int i = 0; i < forecast_count; ++i) {
+        content_forecast_day_t *dst = &s_forecast[i];
+        memset(dst, 0, sizeof(*dst));
+        if (!forecast || !forecast[i].valid) continue;   /* keeps the column empty */
+        copy_utf8(dst->label, sizeof(dst->label), forecast[i].label);
+        dst->high_c = weather_temp_clamp(forecast[i].high_c);
+        dst->low_c = weather_temp_clamp(forecast[i].low_c);
+        dst->icon = forecast[i].icon < CONTENT_WEATHER_ICON_SUN ||
+                            forecast[i].icon > CONTENT_WEATHER_ICON_HAZE
+                        ? CONTENT_WEATHER_ICON_NONE
+                        : forecast[i].icon;
+        dst->valid = dst->label[0] != '\0';
+    }
+    s_forecast_count = forecast_count;
+    s_weather_icon = icon;
 }
 
 void content_page_set_weather(const char *text)
 {
-    content_page_set_weather_lines(text, NULL, NULL);
+    content_page_set_weather_lines(text, NULL, NULL, 0, CONTENT_WEATHER_ICON_NONE);
 }
 
 /* ---- Snapshot and fingerprint -------------------------------------------- */
@@ -389,7 +435,11 @@ static void snapshot_build(const content_config_t *cfg, bool with_status,
     }
     copy_text(snap->weather, sizeof(snap->weather), s_weather_main);
     copy_text(snap->weather_detail, sizeof(snap->weather_detail), s_weather_detail);
-    copy_text(snap->weather_forecast, sizeof(snap->weather_forecast), s_weather_forecast);
+    snap->weather_icon = s_weather_icon;
+    snap->forecast_count = s_forecast_count;
+    for (int i = 0; i < CONTENT_FORECAST_DAYS; ++i) {
+        snap->forecast[i] = s_forecast[i];
+    }
 
     time_t now = time(NULL);
     struct tm local;
@@ -515,7 +565,7 @@ static uint32_t hash_int(uint32_t hash, int value)
 static uint32_t snapshot_hash(const content_snapshot_t *snap)
 {
     uint32_t hash = 2166136261U;
-    hash = hash_str(hash, "content-v4");
+    hash = hash_str(hash, "content-v8");
     hash = hash_int(hash, snap->with_status ? 1 : 0);
     /* Coarse battery state only: one redraw per 10 % step, plus the exact
      * crossings of the 15 % (LOW) and 8 % (CHARGE ME) thresholds. */
@@ -533,7 +583,15 @@ static uint32_t snapshot_hash(const content_snapshot_t *snap)
     hash = hash_str(hash, snap->note[1]);
     hash = hash_str(hash, snap->weather);
     hash = hash_str(hash, snap->weather_detail);
-    hash = hash_str(hash, snap->weather_forecast);
+    hash = hash_int(hash, (int)snap->weather_icon);
+    hash = hash_int(hash, snap->forecast_count);
+    for (int i = 0; i < snap->forecast_count; ++i) {
+        const content_forecast_day_t *day = &snap->forecast[i];
+        hash = hash_str(hash, day->label);
+        hash = hash_int(hash, day->high_c);
+        hash = hash_int(hash, day->low_c);
+        hash = hash_int(hash, (int)day->icon);
+    }
     /* AP credentials appear and disappear with the radio; not a daily change,
      * but the page must not keep stale credentials after STA comes up. */
     hash = hash_str(hash, snap->ap);
@@ -549,6 +607,165 @@ uint32_t content_page_fingerprint(bool with_status)
     return snapshot_hash(&snap);
 }
 
+/* ---- Weather icon -------------------------------------------------------- */
+
+/* Every glyph is drawn procedurally inside a 64 x 64 design box and sampled
+ * with nearest neighbour, so one set of shapes serves 64 px (portrait) and
+ * 48 px (landscape) without a bitmap blob. The panel inks do the rest: the sun
+ * is yellow, rain and snow blue, lightning red, cloud and fog black. */
+#define ICON_BOX  64
+#define ICON_UNIT 1000   /* ray directions/radii are fixed point x1000 */
+
+static bool icon_disc(int x, int y, int cx, int cy, int r)
+{
+    const int dx = x - cx, dy = y - cy;
+    return dx * dx + dy * dy <= r * r;
+}
+
+static bool icon_round_rect(int x, int y, int x0, int y0, int x1, int y1, int r)
+{
+    const int cx = x < x0 + r ? x0 + r : (x > x1 - r ? x1 - r : x);
+    const int cy = y < y0 + r ? y0 + r : (y > y1 - r ? y1 - r : y);
+    const int dx = x - cx, dy = y - cy;
+    return dx * dx + dy * dy <= r * r;
+}
+
+/* Sun ray: `along` runs from inner to outer, `half` is half the thickness. */
+static bool icon_ray(int x, int y, int cx, int cy, int ux, int uy,
+                     int inner, int outer, int half)
+{
+    const int dx = x - cx, dy = y - cy;
+    int perp = dx * uy - dy * ux;
+    if (perp < 0) perp = -perp;
+    const int along = dx * ux + dy * uy;
+    return along >= inner * ICON_UNIT && along <= outer * ICON_UNIT &&
+           perp <= half * ICON_UNIT;
+}
+
+/* Distance to a thick segment; float keeps the drop and bolt maths readable. */
+static bool icon_segment(int x, int y, float x0, float y0, float x1, float y1,
+                         float half)
+{
+    const float dx = x1 - x0, dy = y1 - y0;
+    const float length = dx * dx + dy * dy;
+    float t = length > 0.0f ? ((float)(x - x0) * dx + (float)(y - y0) * dy) / length
+                            : 0.0f;
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    const float px = x0 + t * dx - (float)x;
+    const float py = y0 + t * dy - (float)y;
+    return px * px + py * py <= half * half;
+}
+
+static bool icon_cloud(int x, int y, int ox, int oy)
+{
+    x -= ox;
+    y -= oy;
+    return icon_round_rect(x, y, 10, 38, 55, 52, 6) ||
+           icon_disc(x, y, 29, 30, 13) || icon_disc(x, y, 46, 36, 9);
+}
+
+/* Lightning: a thick zigzag, drawn before the cloud so the cloud hides its
+ * root. */
+static bool icon_bolt(int x, int y)
+{
+    return icon_segment(x, y, 42, 42, 31, 53, 2.2f) ||
+           icon_segment(x, y, 31, 53, 39, 53, 2.2f) ||
+           icon_segment(x, y, 39, 53, 30, 63, 2.2f);
+}
+
+static bool icon_snowflake(int x, int y, int cx, int cy)
+{
+    /* Three strokes through the centre: 0°, 60° and 120° (cos 60 = 0.5,
+     * sin 60 = 0.866), half length 6.5. */
+    static const float k_dx[3] = {6.5f, 3.25f, -3.25f};
+    static const float k_dy[3] = {0.0f, 5.63f, 5.63f};
+    for (int i = 0; i < 3; ++i) {
+        if (icon_segment(x, y, (float)cx - k_dx[i], (float)cy - k_dy[i],
+                         (float)cx + k_dx[i], (float)cy + k_dy[i], 1.3f)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Colour for one design-box point, or ICON_NONE_COLOR when it stays blank. */
+#define ICON_NONE_COLOR 0xFF
+
+static uint8_t icon_pixel(content_weather_icon_t kind, int x, int y)
+{
+    static const int ray_dir[8][2] = {
+        {1000, 0}, {707, 707}, {0, 1000}, {-707, 707},
+        {-1000, 0}, {-707, -707}, {0, -1000}, {707, -707},
+    };
+
+    switch (kind) {
+    case CONTENT_WEATHER_ICON_SUN:
+        if (icon_disc(x, y, 32, 32, 13)) return SCREEN_COLOR_YELLOW;
+        for (int i = 0; i < 8; ++i) {
+            if (icon_ray(x, y, 32, 32, ray_dir[i][0], ray_dir[i][1], 19, 28, 2)) {
+                return SCREEN_COLOR_BLACK;
+            }
+        }
+        break;
+    case CONTENT_WEATHER_ICON_PARTLY:
+        if (icon_disc(x, y, 22, 20, 10)) return SCREEN_COLOR_YELLOW;
+        if (icon_cloud(x, y, 0, 0)) return SCREEN_COLOR_BLACK;
+        break;
+    case CONTENT_WEATHER_ICON_CLOUD:
+        if (icon_cloud(x, y, 0, 0)) return SCREEN_COLOR_BLACK;
+        break;
+    case CONTENT_WEATHER_ICON_RAIN:
+        if (icon_cloud(x, y, 0, -8)) return SCREEN_COLOR_BLACK;
+        for (int i = 0; i < 3; ++i) {
+            const float sx = 18.0f + 14.0f * (float)i;
+            if (icon_segment(x, y, sx, 47, sx - 4, 61, 1.8f)) {
+                return SCREEN_COLOR_BLUE;
+            }
+        }
+        break;
+    case CONTENT_WEATHER_ICON_THUNDER:
+        if (icon_bolt(x, y)) return SCREEN_COLOR_RED;
+        if (icon_cloud(x, y, 0, -8)) return SCREEN_COLOR_BLACK;
+        break;
+    case CONTENT_WEATHER_ICON_SNOW:
+        if (icon_cloud(x, y, 0, -8)) return SCREEN_COLOR_BLACK;
+        for (int i = 0; i < 3; ++i) {
+            if (icon_snowflake(x, y, 18 + 14 * i, 54)) return SCREEN_COLOR_BLUE;
+        }
+        break;
+    case CONTENT_WEATHER_ICON_HAZE:
+        if (icon_cloud(x, y, 0, -8)) return SCREEN_COLOR_BLACK;
+        if (x >= 14 && x <= 44 && y >= 46 && y <= 50) return SCREEN_COLOR_BLACK;
+        if (x >= 24 && x <= 54 && y >= 55 && y <= 59) return SCREEN_COLOR_BLACK;
+        break;
+    default:
+        break;
+    }
+    return ICON_NONE_COLOR;
+}
+
+/* Samples the design box into one on-page square: nearest neighbour, so a
+ * 32 px forecast glyph is the same artwork at half size. */
+static uint8_t icon_pixel_at(content_weather_icon_t kind, int size, int x, int y)
+{
+    if (kind == CONTENT_WEATHER_ICON_NONE || size <= 0 || x < 0 || x >= size ||
+        y < 0 || y >= size) {
+        return ICON_NONE_COLOR;
+    }
+    const int dx = ((2 * x + 1) * ICON_BOX) / (2 * size);
+    const int dy = ((2 * y + 1) * ICON_BOX) / (2 * size);
+    return icon_pixel(kind, dx, dy);
+}
+
+/* Absolute page coordinates in, icon-box coordinates out: the origin is
+ * subtracted exactly once, here. Callers must not subtract it again. */
+static uint8_t page_icon_pixel(int x, int y)
+{
+    const page_layout_t *l = &s_layout;
+    return icon_pixel_at(l->icon, l->icon_size, x - l->icon_x, y - l->icon_y);
+}
+
 /* ---- Layout and pixel fill ----------------------------------------------- */
 
 static void layout(const content_snapshot_t *snap, int ui_w, int ui_h)
@@ -560,6 +777,7 @@ static void layout(const content_snapshot_t *snap, int ui_w, int ui_h)
     l->ui_w = ui_w;
     l->ui_h = ui_h;
     const bool compact = ui_h < ui_w;
+    l->compact = compact;
     l->margin = compact ? 72 : ui_w * 15 / 100;
 
     run_build(&l->date, s_snap.date);
@@ -570,7 +788,6 @@ static void layout(const content_snapshot_t *snap, int ui_w, int ui_h)
     run_build(&l->term, s_snap.term);
     run_build(&l->weather, s_snap.weather);
     run_build(&l->detail, s_snap.weather_detail);
-    run_build(&l->forecast, s_snap.weather_forecast);
     run_build(&l->updated, s_snap.clock);
     run_build(&l->count, s_snap.countdown);
     for (int i = 0; i < CONTENT_NOTE_LINES; ++i) {
@@ -613,30 +830,102 @@ static void layout(const content_snapshot_t *snap, int ui_w, int ui_h)
      * 432 px wide and would cross the 416 px border, so step the line down a
      * size instead of truncating the text. 16 px is the floor: the formatted
      * line can never be wider than that inside the card. */
+    l->icon = s_snap.weather_icon;
+    l->icon_size = l->icon == CONTENT_WEATHER_ICON_NONE
+                       ? 0
+                       : (compact ? 48 : ICON_BOX);
+    const int gap = l->icon_size ? (compact ? 10 : 18) : 0;
     l->weather_scale = SCALE_HERO;
-    while (l->weather_scale > 1 && l->weather.width * l->weather_scale > inner) {
+    while (l->weather_scale > 1 &&
+           l->weather.width * l->weather_scale + l->icon_size + gap > inner) {
         --l->weather_scale;
     }
-    l->weather_x = center_x(&l->weather, l->weather_scale, ui_w);
-    l->weather_y = l->box_y0 + (compact ? 6 : 24) +
+    /* Icon and condition share one centred group, so the glyph always sits on
+     * the line's optical centre instead of pushing the text off square. */
+    const int group_w = l->icon_size + gap + l->weather.width * l->weather_scale;
+    int group_x = (ui_w - group_w) / 2;
+    if (group_x < 0) group_x = 0;
+    l->icon_x = group_x;
+    l->weather_x = group_x + l->icon_size + gap;
+    l->weather_y = l->box_y0 + (compact ? 6 : 18) +
                    (SCALE_HERO - l->weather_scale) * FONT_H / 2;
+    l->icon_y = l->weather_y + (FONT_H * l->weather_scale) / 2 - l->icon_size / 2;
     l->detail_x = center_x(&l->detail, SCALE_BODY, ui_w);
-    l->detail_y = l->box_y0 + (compact ? 62 : 94);
-    l->forecast_x = center_x(&l->forecast, SCALE_BODY, ui_w);
-    l->forecast_y = l->box_y0 + (compact ? 88 : 122);
-    l->updated_x = center_x(&l->updated, SCALE_BODY, ui_w);
-    l->updated_y = l->box_y0 + (compact ? 130 : 176);
+    l->detail_y = l->box_y0 + 62;
+    if (compact) {
+        /* Flat card (160 px): the forecast shrinks to one text line. */
+        char line[96];
+        line[0] = '\0';
+        char work[24];
+        for (int i = 0; i < s_snap.forecast_count; ++i) {
+            const content_forecast_day_t *day = &s_snap.forecast[i];
+            if (!day->valid) continue;
+            if (line[0] != '\0') strlcat(line, "  ", sizeof(line));
+            strlcat(line, day->label, sizeof(line));
+            (void)snprintf(work, sizeof(work), " %d/%d", (int)day->high_c,
+                           (int)day->low_c);
+            strlcat(line, work, sizeof(line));
+        }
+        run_build(&l->forecast, line);
+        run_fit(&l->forecast, inner);
+        l->forecast_x = center_x(&l->forecast, SCALE_BODY, ui_w);
+        l->forecast_y = l->box_y0 + 88;
+        l->updated_x = center_x(&l->updated, SCALE_BODY, ui_w);
+        l->updated_y = l->box_y0 + 130;
+        l->footer_y = l->box_y0 + 176;
+    } else {
+        /* Portrait card (220 px): 今天 / 明天 / 后天 as three columns, each
+         * label + glyph + high above low. The detail line and the clock share
+         * one footer line, which is what keeps the block inside 220 px. */
+        const int cols = s_snap.forecast_count;
+        const int col_w = cols > 0 ? inner / cols : inner;
+        l->fc_icon_size = cols > 0 ? 32 : 0;
+        l->fc_label_y = l->box_y0 + 82;
+        l->fc_icon_y = l->box_y0 + 104;
+        l->fc_high_y = l->box_y0 + 140;
+        l->fc_low_y = l->box_y0 + 158;
+        char work[24];
+        for (int i = 0; i < cols; ++i) {
+            const content_forecast_day_t *day = &s_snap.forecast[i];
+            if (!day->valid) continue;
+            run_build(&l->fc_label[i], day->label);
+            (void)snprintf(work, sizeof(work), "%d°", (int)day->high_c);
+            run_build(&l->fc_high[i], work);
+            (void)snprintf(work, sizeof(work), "%d°", (int)day->low_c);
+            run_build(&l->fc_low[i], work);
+            l->fc_icon[i] = day->icon;
+            /* Symmetric centres: 110 / 240 / 370 px on the 480 px card. */
+            const int cx = ui_w / 2 - (cols - 1) * col_w / 2 + i * col_w;
+            l->fc_label_x[i] = cx - l->fc_label[i].width / 2;
+            l->fc_high_x[i] = cx - l->fc_high[i].width / 2;
+            l->fc_low_x[i] = cx - l->fc_low[i].width / 2;
+            l->fc_icon_x[i] = cx - l->fc_icon_size / 2;
+        }
+        char footer[96];
+        if (s_snap.weather_detail[0] != '\0') {
+            (void)snprintf(footer, sizeof(footer), "%s · %s", s_snap.weather_detail,
+                           s_snap.clock);
+        } else {
+            copy_text(footer, sizeof(footer), s_snap.clock);
+        }
+        run_build(&l->footer, footer);
+        run_fit(&l->footer, inner);
+        l->footer_x = center_x(&l->footer, SCALE_BODY, ui_w);
+        l->footer_y = l->box_y0 + 192;
+    }
 
     /* Countdown, notes, status. */
     run_fit(&l->count, ui_w - 2 * l->margin);
     l->count_y = compact ? 320 : 486;
     l->count_x = center_x(&l->count, SCALE_LUNAR, ui_w);
 
-    l->note_x = l->margin;
+    /* Both note lines are centred on their own width, so a short line sits
+     * under the middle of a long one instead of hanging off the left margin. */
     l->note_y[0] = compact ? 360 : 538;
     l->note_y[1] = compact ? 384 : 566;
     for (int i = 0; i < CONTENT_NOTE_LINES; ++i) {
         run_fit(&l->note[i], ui_w - 2 * l->margin);
+        l->note_x[i] = center_x(&l->note[i], SCALE_BODY, ui_w);
     }
 
     char status[96];
@@ -697,6 +986,9 @@ static uint8_t page_pixel(int x, int y)
         return SCREEN_COLOR_RED;
     }
 
+    const uint8_t icon = page_icon_pixel(x, y);
+    if (icon != ICON_NONE_COLOR) return icon;
+
     if (glyph_at(&l->date, l->date_x, l->date_y, SCALE_DATE, x, y)) {
         return SCREEN_COLOR_BLACK;
     }
@@ -718,21 +1010,49 @@ static uint8_t page_pixel(int x, int y)
     if (glyph_at(&l->weather, l->weather_x, l->weather_y, l->weather_scale, x, y)) {
         return SCREEN_COLOR_BLACK;
     }
-    if (glyph_at(&l->detail, l->detail_x, l->detail_y, SCALE_BODY, x, y)) {
+    if (l->compact &&
+        glyph_at(&l->detail, l->detail_x, l->detail_y, SCALE_BODY, x, y)) {
         return SCREEN_COLOR_BLACK;
     }
-    if (glyph_at(&l->forecast, l->forecast_x, l->forecast_y, SCALE_BODY, x, y)) {
-        return SCREEN_COLOR_BLACK;
-    }
-    if (glyph_at(&l->updated, l->updated_x, l->updated_y, SCALE_BODY, x, y)) {
-        return SCREEN_COLOR_BLACK;
+    if (l->compact) {
+        /* Flat card: forecast and clock keep their own small lines. */
+        if (glyph_at(&l->forecast, l->forecast_x, l->forecast_y, SCALE_BODY, x, y)) {
+            return SCREEN_COLOR_BLACK;
+        }
+        if (glyph_at(&l->updated, l->updated_x, l->updated_y, SCALE_BODY, x, y)) {
+            return SCREEN_COLOR_BLACK;
+        }
+    } else {
+        /* Tall card: three forecast columns and the detail · clock footer. */
+        for (int i = 0; i < CONTENT_FORECAST_DAYS; ++i) {
+            if (!s_snap.forecast[i].valid) continue;
+            const uint8_t day_icon = icon_pixel_at(l->fc_icon[i], l->fc_icon_size,
+                                                   x - l->fc_icon_x[i],
+                                                   y - l->fc_icon_y);
+            if (day_icon != ICON_NONE_COLOR) return day_icon;
+            if (glyph_at(&l->fc_label[i], l->fc_label_x[i], l->fc_label_y,
+                         SCALE_BODY, x, y)) {
+                return SCREEN_COLOR_BLACK;
+            }
+            if (glyph_at(&l->fc_high[i], l->fc_high_x[i], l->fc_high_y,
+                         SCALE_BODY, x, y)) {
+                return SCREEN_COLOR_BLACK;
+            }
+            if (glyph_at(&l->fc_low[i], l->fc_low_x[i], l->fc_low_y,
+                         SCALE_BODY, x, y)) {
+                return SCREEN_COLOR_BLACK;
+            }
+        }
+        if (glyph_at(&l->footer, l->footer_x, l->footer_y, SCALE_BODY, x, y)) {
+            return SCREEN_COLOR_BLACK;
+        }
     }
     if (glyph_at(&l->count, l->count_x, l->count_y, SCALE_LUNAR, x, y)) {
         return SCREEN_COLOR_BLACK;
     }
     for (int i = 0; i < CONTENT_NOTE_LINES; ++i) {
         if (!s_snap.has_note[i]) continue;
-        if (glyph_at(&l->note[i], l->note_x, l->note_y[i], SCALE_BODY, x, y)) {
+        if (glyph_at(&l->note[i], l->note_x[i], l->note_y[i], SCALE_BODY, x, y)) {
             return SCREEN_COLOR_BLACK;
         }
     }

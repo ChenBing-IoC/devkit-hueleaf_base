@@ -853,49 +853,82 @@ static void append_int(char *dst, size_t size, int value)
     strlcat(dst, text, size);
 }
 
-void weather_format_lines(const weather_cache_t *cache,
-                          char *main_line, size_t main_size,
-                          char *detail_line, size_t detail_size,
-                          char *forecast_line, size_t forecast_size)
+/* Amap composes condition names ("雷阵雨伴有冰雹", "大雨到暴雨", "雨夹雪"), so
+ * the glyph is chosen by substring rather than an exact table. Order matters:
+ * a thunderstorm with hail is thunder, sleet is snow, "晴间多云" is partly. */
+static content_weather_icon_t icon_for_condition(const char *text)
 {
-    if (main_line == NULL || main_size == 0) return;
-    if (detail_line != NULL && detail_size > 0) detail_line[0] = '\0';
-    if (forecast_line != NULL && forecast_size > 0) forecast_line[0] = '\0';
+    if (text == NULL || text[0] == '\0') return CONTENT_WEATHER_ICON_NONE;
+    if (strstr(text, "雷") != NULL) return CONTENT_WEATHER_ICON_THUNDER;
+    if (strstr(text, "雪") != NULL) return CONTENT_WEATHER_ICON_SNOW;
+    if (strstr(text, "雨") != NULL) return CONTENT_WEATHER_ICON_RAIN;
+    if (strstr(text, "雾") != NULL || strstr(text, "霾") != NULL ||
+        strstr(text, "沙") != NULL || strstr(text, "尘") != NULL ||
+        strstr(text, "风") != NULL) {
+        return CONTENT_WEATHER_ICON_HAZE;
+    }
+    if (strstr(text, "晴") != NULL) {
+        return strstr(text, "云") != NULL ? CONTENT_WEATHER_ICON_PARTLY
+                                          : CONTENT_WEATHER_ICON_SUN;
+    }
+    if (strstr(text, "云") != NULL) return CONTENT_WEATHER_ICON_PARTLY;
+    return CONTENT_WEATHER_ICON_CLOUD;   /* 阴 and anything unmapped */
+}
+
+/* "晴 12°" — Chinese order: condition first, then the temperature. */
+static void format_main(const weather_cache_t *cache, char *dst, size_t size)
+{
+    if (dst == NULL || size == 0) return;
     if (cache == NULL || !cache->has_data) {
-        strlcpy(main_line, "天气 --", main_size);
+        strlcpy(dst, "天气 --", size);
         return;
     }
-
     const int temperature = (cache->temp_x10 >= 0)
                                 ? (cache->temp_x10 + 5) / 10
                                 : (cache->temp_x10 - 5) / 10;
-    /* Chinese order: condition first, then the temperature. */
-    strlcpy(main_line, cache->text[0] != '\0' ? cache->text : "天气", main_size);
-    strlcat(main_line, " ", main_size);
-    append_int(main_line, main_size, temperature);
-    strlcat(main_line, "°", main_size);
+    strlcpy(dst, cache->text[0] != '\0' ? cache->text : "天气", size);
+    strlcat(dst, " ", size);
+    append_int(dst, size, temperature);
+    strlcat(dst, "°", size);
+}
 
-    if (detail_line != NULL && detail_size > 0) {
-        strlcpy(detail_line, "最高 ", detail_size);
-        append_int(detail_line, detail_size, cache->today_max);
-        strlcat(detail_line, "° / 最低 ", detail_size);
-        append_int(detail_line, detail_size, cache->today_min);
-        strlcat(detail_line, "°", detail_size);
-    }
+/* "最高 22° / 最低 11°" */
+static void format_detail(const weather_cache_t *cache, char *dst, size_t size)
+{
+    if (dst == NULL || size == 0) return;
+    dst[0] = '\0';
+    if (cache == NULL || !cache->has_data) return;
+    strlcpy(dst, "最高 ", size);
+    append_int(dst, size, cache->today_max);
+    strlcat(dst, "° / 最低 ", size);
+    append_int(dst, size, cache->today_min);
+    strlcat(dst, "°", size);
+}
 
-    if (forecast_line != NULL && forecast_size > 0) {
-        static const char *const k_day[3] = {"今天", "明天", "后天"};
-        for (int i = 0; i < cache->day_count && i < WEATHER_DAY_COUNT; ++i) {
-            if (!cache->days[i].valid) continue;
-            if (forecast_line[0] != '\0') strlcat(forecast_line, "  ", forecast_size);
-            strlcat(forecast_line, i < 3 ? k_day[i] : weekday_zh(cache->days[i].weekday),
-                    forecast_size);
-            strlcat(forecast_line, " ", forecast_size);
-            append_int(forecast_line, forecast_size, cache->days[i].max_c);
-            strlcat(forecast_line, "/", forecast_size);
-            append_int(forecast_line, forecast_size, cache->days[i].min_c);
-        }
+/* Structured forecast for the page: each day gets a short label, the high/low
+ * pair and the condition glyph, so the renderer can lay it out as columns. */
+static int format_days(const weather_cache_t *cache, content_forecast_day_t *days,
+                       int max_days)
+{
+    static const char *const k_day[3] = {"今天", "明天", "后天"};
+    if (days == NULL || max_days <= 0) return 0;
+    memset(days, 0, (size_t)max_days * sizeof(*days));
+    if (cache == NULL || !cache->has_data) return 0;
+
+    int count = 0;
+    for (int i = 0; i < cache->day_count && i < WEATHER_DAY_COUNT &&
+                    count < max_days; ++i) {
+        const weather_day_t *src = &cache->days[i];
+        if (!src->valid) continue;
+        content_forecast_day_t *dst = &days[count++];
+        strlcpy(dst->label, i < 3 ? k_day[i] : weekday_zh(src->weekday),
+                sizeof(dst->label));
+        dst->high_c = src->max_c;
+        dst->low_c = src->min_c;
+        dst->icon = icon_for_condition(src->text);
+        dst->valid = true;
     }
+    return count;
 }
 
 void weather_publish_page(void)
@@ -904,9 +937,11 @@ void weather_publish_page(void)
     weather_cache_get(&cache);
     char main_line[40];
     char detail_line[64];
-    char forecast_line[96];
-    weather_format_lines(&cache, main_line, sizeof(main_line),
-                         detail_line, sizeof(detail_line),
-                         forecast_line, sizeof(forecast_line));
-    content_page_set_weather_lines(main_line, detail_line, forecast_line);
+    content_forecast_day_t days[CONTENT_FORECAST_DAYS];
+    format_main(&cache, main_line, sizeof(main_line));
+    format_detail(&cache, detail_line, sizeof(detail_line));
+    const int day_count = format_days(&cache, days, CONTENT_FORECAST_DAYS);
+    content_page_set_weather_lines(main_line, detail_line, days, day_count,
+                                   cache.has_data ? icon_for_condition(cache.text)
+                                                  : CONTENT_WEATHER_ICON_NONE);
 }

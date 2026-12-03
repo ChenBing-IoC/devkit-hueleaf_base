@@ -6,10 +6,8 @@
 #include "esp_err.h"
 
 /* Network identity settings kept in one NVS namespace:
- *   nrcfg/ap_pass   SoftAP WPA2 password ("hueleaf-" + 4 MAC hex digits)
- *   netcfg/token    optional API token, "" when the API is open
- * Values are plain text: NVS is not encrypted, and the token only guards
- * against accidental changes from another device on the same LAN. */
+ *   netcfg/ap_pass   SoftAP WPA2 password ("hueleaf-" + 4 MAC hex digits)
+ *   netcfg/token_h   salted SHA-256 of optional API token (absent = open API) */
 #define NETCFG_NS "netcfg"
 
 esp_err_t netcfg_init(void);
@@ -20,8 +18,8 @@ esp_err_t netcfg_get_ap_password(char *buf, size_t len);
 esp_err_t netcfg_set_ap_password(const char *password);
 esp_err_t netcfg_reset_ap_password(void);
 
-/* Optional API token. An empty value disables the check. */
-esp_err_t netcfg_get_api_token(char *buf, size_t len);
+/* Optional API token (stored as salted SHA-256). Empty token disables the check. */
+bool netcfg_check_api_token(const char *given);
 esp_err_t netcfg_set_api_token(const char *token);
 bool netcfg_token_set(void);
 

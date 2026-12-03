@@ -95,6 +95,8 @@ static void log_heap_stats(const char *event, uint32_t id)
 
 static esp_err_t send_json(httpd_req_t *req, const char *json);
 static esp_err_t read_json_body(httpd_req_t *req, char *body, size_t capacity);
+static int append_lit(char *dst, size_t capacity, int used, const char *lit);
+static int append_json_name(char *dst, size_t capacity, int used, const char *src);
 static void frame_job_task(void *arg);
 static const char *job_kind_name(job_kind_t kind)
 {
@@ -252,29 +254,17 @@ void web_server_set_net_changed_cb(web_server_net_cb_t cb)
 }
 
 /* Empty token keeps the historical behaviour: every request is accepted.
- * Header form wins over the query form so a token in the URL never hides a
- * mismatching header. */
+ * Only the X-Auth-Token header is accepted (no URL query parameter). */
 static bool request_token_ok(httpd_req_t *req)
 {
-    char want[65];
-    (void)netcfg_get_api_token(want, sizeof(want));
-    if (want[0] == 0) {
+    if (!netcfg_token_set()) {
         return true;
     }
 
     char given[65];
     if (httpd_req_get_hdr_value_str(req, "X-Auth-Token", given, sizeof(given)) == ESP_OK &&
-        strcmp(given, want) == 0) {
+        netcfg_check_api_token(given)) {
         return true;
-    }
-
-    char query[128];
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
-        char value[65];
-        if (httpd_query_key_value(query, "token", value, sizeof(value)) == ESP_OK &&
-            strcmp(value, want) == 0) {
-            return true;
-        }
     }
     return false;
 }
@@ -494,10 +484,11 @@ static void send_power_json(httpd_req_t *req)
     const power_mgr_config_t cfg = power_mgr_config();
     const int soc = axp2101_battery_percent();
     const int n = snprintf(json, sizeof(json),
-        "{\"ok\":true,\"mode\":\"%s\",\"interval_min\":%u,\"deep_ok\":%s,"
+        "{\"ok\":true,\"mode\":\"%s\",\"interval_min\":%u,\"motion_wake\":%s,\"deep_ok\":%s,"
         "\"wake_pins\":{\"25\":%s,\"4\":%s,\"28\":%s,\"23\":%s},"
         "\"last_wake\":\"%s\",\"usb\":%s,\"batt\":%d,\"sleep_state\":\"%s\"}",
         power_mgr_mode_name(cfg.mode), (unsigned)cfg.interval_min,
+        cfg.motion_wake ? "true" : "false",
         power_mgr_deep_ok() ? "true" : "false",
         power_mgr_wake_pin_valid(25) ? "true" : "false",
         power_mgr_wake_pin_valid(4) ? "true" : "false",
@@ -541,6 +532,7 @@ static esp_err_t power_post_handler(httpd_req_t *req)
     cJSON *root = cJSON_ParseWithOpts(body, NULL, true);
     const cJSON *interval = cJSON_GetObjectItemCaseSensitive(root, "interval_min");
     const cJSON *mode = cJSON_GetObjectItemCaseSensitive(root, "mode");
+    const cJSON *motion = cJSON_GetObjectItemCaseSensitive(root, "motion_wake");
     int pwr_mode = (int)cur.mode;
     if (mode) {
         pwr_mode = -1;
@@ -552,17 +544,20 @@ static esp_err_t power_post_handler(httpd_req_t *req)
     }
     const double interval_min = interval && cJSON_IsNumber(interval)
                                     ? interval->valuedouble : (double)cur.interval_min;
+    const bool motion_wake = motion ? cJSON_IsTrue(motion) : cur.motion_wake;
     const bool valid = cJSON_IsObject(root) && pwr_mode >= 0 &&
         (!interval || cJSON_IsNumber(interval)) &&
+        (!motion || cJSON_IsBool(motion)) &&
         interval_min >= 0 && interval_min <= POWER_INTERVAL_MAX_MIN &&
         interval_min == (uint16_t)interval_min;
     cJSON_Delete(root);
     if (!valid) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                            "mode auto|light|deep, interval_min 0..10080");
+                            "mode auto|light|deep, interval_min 0..10080, motion_wake bool");
         return ESP_FAIL;
     }
-    esp_err_t err = power_mgr_set_config((power_mgr_mode_t)pwr_mode, (uint16_t)interval_min);
+    esp_err_t err = power_mgr_set_config((power_mgr_mode_t)pwr_mode, (uint16_t)interval_min,
+                                         motion_wake);
     if (err != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
         return ESP_FAIL;
@@ -652,20 +647,10 @@ static esp_err_t token_post_handler(httpd_req_t *req)
 static esp_err_t wifi_connect_handler(httpd_req_t *req)
 {
     char body[256];
-    if (req->content_len == 0 || req->content_len >= sizeof(body)) {
+    if (read_json_body(req, body, sizeof(body)) != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "wifi request size");
         return ESP_FAIL;
     }
-    size_t received = 0;
-    while (received < req->content_len) {
-        int n = httpd_req_recv(req, body + received, req->content_len - received);
-        if (n <= 0) {
-            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "incomplete wifi request");
-            return ESP_FAIL;
-        }
-        received += (size_t)n;
-    }
-    body[received] = 0;
     cJSON *root = cJSON_ParseWithOpts(body, NULL, true);
     const cJSON *ssid_json = cJSON_GetObjectItemCaseSensitive(root, "ssid");
     const cJSON *pass_json = cJSON_GetObjectItemCaseSensitive(root, "password");
@@ -683,12 +668,71 @@ static esp_err_t wifi_connect_handler(httpd_req_t *req)
     cJSON_Delete(root);
 
     esp_err_t err = wifi_mgr_connect(ssid, pass);
+    if (err == ESP_ERR_NO_MEM) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "saved network list full, forget one first");
+        return ESP_FAIL;
+    }
     if (err != ESP_OK) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
         return ESP_FAIL;
     }
     send_json(req, "{\"ok\":true,\"msg\":\"connecting\"}");
     return ESP_OK;
+}
+
+/* Stored networks in try order; passwords are never sent back. */
+static esp_err_t wifi_saved_get_handler(httpd_req_t *req)
+{
+    static char json[512];
+    const int count = wifi_mgr_saved_count();
+    int used = snprintf(json, sizeof(json), "{\"ok\":true,\"max\":%d,\"saved\":[", WIFI_MAX_SAVED);
+    for (int i = 0; i < count; i++) {
+        char ssid[33] = { 0 };
+        if (wifi_mgr_saved_ssid(i, ssid, sizeof(ssid)) != ESP_OK) continue;
+        if (i) used = append_lit(json, sizeof(json), used, ",");
+        used = append_json_name(json, sizeof(json), used, ssid);
+        if (used < 0) break;
+    }
+    if (used >= 0) {
+        used = append_lit(json, sizeof(json), used, "]}");
+    }
+    if (used < 0) {
+        return send_json(req, "{\"ok\":false,\"err\":\"overflow\"}");
+    }
+    return send_json(req, json);
+}
+
+static esp_err_t wifi_forget_handler(httpd_req_t *req)
+{
+    char body[96];
+    if (read_json_body(req, body, sizeof(body)) != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "body size");
+        return ESP_FAIL;
+    }
+    cJSON *root = cJSON_ParseWithOpts(body, NULL, true);
+    const cJSON *ssid_json = cJSON_GetObjectItemCaseSensitive(root, "ssid");
+    const bool valid = cJSON_IsObject(root) && cJSON_IsString(ssid_json) &&
+        ssid_json->valuestring[0] && strlen(ssid_json->valuestring) <= 32;
+    char ssid[33] = { 0 };
+    if (valid) {
+        memcpy(ssid, ssid_json->valuestring, strlen(ssid_json->valuestring) + 1);
+    }
+    cJSON_Delete(root);
+    if (!valid) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid ssid");
+        return ESP_FAIL;
+    }
+    const esp_err_t err = wifi_mgr_forget(ssid);
+    if (err == ESP_ERR_NOT_FOUND) {
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "unknown ssid");
+        return ESP_FAIL;
+    }
+    if (err != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
+        return ESP_FAIL;
+    }
+    return send_json(req, "{\"ok\":true}");
 }
 
 /* Validate each six-ink chunk before writing it to controller RAM. */
@@ -1868,7 +1912,7 @@ esp_err_t web_server_start(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
-    config.max_uri_handlers = 32;
+    config.max_uri_handlers = 36;
     config.stack_size = 12288;
     config.max_open_sockets = 7;
     config.recv_wait_timeout = 5;
@@ -1892,7 +1936,9 @@ esp_err_t web_server_start(void)
         { .uri = "/eink_pipeline.js", .method = HTTP_GET, .handler = pipeline_get_handler },
         { .uri = "/api/status", .method = HTTP_GET, .handler = status_get_handler },
         { .uri = "/api/wifi/scan", .method = HTTP_GET, .handler = wifi_scan_handler },
+        { .uri = "/api/wifi/saved", .method = HTTP_GET, .handler = wifi_saved_get_handler },
         { .uri = "/api/wifi/connect", .method = HTTP_POST, .handler = wifi_connect_handler },
+        { .uri = "/api/wifi/forget", .method = HTTP_POST, .handler = wifi_forget_handler },
         { .uri = "/api/ap", .method = HTTP_POST, .handler = ap_post_handler },
         { .uri = "/api/token", .method = HTTP_POST, .handler = token_post_handler },
         { .uri = "/api/charge", .method = HTTP_GET, .handler = charge_get_handler },

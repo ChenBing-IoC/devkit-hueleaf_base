@@ -9,7 +9,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-#include "nfc_driver.h"
 #include "pcf8563.h"
 #include "msa321.h"
 #include "imu_app.h"
@@ -490,15 +489,8 @@ void app_main(void)
     }
 
     esp_err_t tf_err = tf_card_mount();
-
     if (tf_err != ESP_OK) {
-        ESP_LOGW(TAG, "TF mount failed: %s  NFC will log only", esp_err_to_name(tf_err));
-    }
-
-    esp_err_t nfc_err = nfc_driver_init();
-
-    if (nfc_err != ESP_OK) {
-        ESP_LOGW(TAG, "NFC init failed: %s", esp_err_to_name(nfc_err));
+        ESP_LOGW(TAG, "TF mount failed: %s", esp_err_to_name(tf_err));
     }
 
     ESP_ERROR_CHECK(screen_driver_init());

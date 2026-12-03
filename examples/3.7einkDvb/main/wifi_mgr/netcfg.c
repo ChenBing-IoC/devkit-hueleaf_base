@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "mbedtls/sha256.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "pin_map.h"
@@ -16,23 +17,24 @@ static const char *TAG = "netcfg";
 
 #define KEY_AP_PASS     "ap_pass"
 #define KEY_TOKEN       "token"
+#define KEY_TOKEN_HASH  "token_h"
 #define AP_PASS_PREFIX  "hueleaf-"
 #define TOKEN_MAX       64
+#define TOKEN_HASH_LEN  32
 #define AP_PASS_MIN     8
 #define AP_PASS_MAX     63
 #define BOOT_HOLD_MS    5000
 #define BOOT_POLL_MS    50
 
-/* wifi_mgr stores the STA credentials in its own namespace; the factory reset
- * erases them here because it runs before wifi_mgr_init() loads them. */
+/* wifi_mgr stores the saved STA credentials in its own namespace; the factory
+ * reset erases them here because it runs before wifi_mgr loads them. */
 #define WIFI_NS         "wifi_cfg"
-#define WIFI_KEY_SSID   "ssid"
-#define WIFI_KEY_PASS   "pass"
 
 static SemaphoreHandle_t s_lock;
 static bool s_ready;
 static char s_ap_pass[AP_PASS_MAX + 1];
-static char s_token[TOKEN_MAX + 1];
+static uint8_t s_token_hash[TOKEN_HASH_LEN];
+static bool s_token_set;
 static char s_suffix[5];
 static char s_host[32];
 
@@ -78,11 +80,40 @@ static void derive_default_ap_pass(char *buf, size_t len)
     snprintf(buf, len, AP_PASS_PREFIX "%s", s_suffix);
 }
 
+static void hash_token(const char *token, uint8_t out[TOKEN_HASH_LEN])
+{
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    const char *prefix = "hueleaf-api-token:";
+    mbedtls_sha256_update(&ctx, (const unsigned char *)prefix, strlen(prefix));
+    mbedtls_sha256_update(&ctx, (const unsigned char *)s_suffix, strlen(s_suffix));
+    mbedtls_sha256_update(&ctx, (const unsigned char *)":", 1);
+    mbedtls_sha256_update(&ctx, (const unsigned char *)token, strlen(token));
+    mbedtls_sha256_finish(&ctx, out);
+    mbedtls_sha256_free(&ctx);
+}
+
+static void save_blob(const char *key, const void *data, size_t len)
+{
+    nvs_handle_t nvs;
+    if (nvs_open(NETCFG_NS, NVS_READWRITE, &nvs) != ESP_OK) {
+        ESP_LOGW(TAG, "nvs open failed");
+        return;
+    }
+    (void)nvs_set_blob(nvs, key, data, len);
+    (void)nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+static void erase_key(const char *ns, const char *key);
+
 static void load_settings(void)
 {
     nvs_handle_t nvs;
     s_ap_pass[0] = 0;
-    s_token[0] = 0;
+    memset(s_token_hash, 0, sizeof(s_token_hash));
+    s_token_set = false;
     if (nvs_open(NETCFG_NS, NVS_READONLY, &nvs) != ESP_OK) {
         return;
     }
@@ -91,12 +122,28 @@ static void load_settings(void)
         !netcfg_text_ok(s_ap_pass, AP_PASS_MIN, AP_PASS_MAX)) {
         s_ap_pass[0] = 0;
     }
-    len = sizeof(s_token);
-    if (nvs_get_str(nvs, KEY_TOKEN, s_token, &len) != ESP_OK ||
-        !netcfg_text_ok(s_token, 8, TOKEN_MAX)) {
-        s_token[0] = 0;
+    size_t hlen = sizeof(s_token_hash);
+    if (nvs_get_blob(nvs, KEY_TOKEN_HASH, s_token_hash, &hlen) == ESP_OK &&
+        hlen == TOKEN_HASH_LEN) {
+        s_token_set = true;
+        nvs_close(nvs);
+        return;
     }
+    /* Migrate legacy plaintext token if present, then erase it from NVS. */
+    char legacy[TOKEN_MAX + 1] = { 0 };
+    len = sizeof(legacy);
+    const bool has_legacy =
+        nvs_get_str(nvs, KEY_TOKEN, legacy, &len) == ESP_OK &&
+        netcfg_text_ok(legacy, 8, TOKEN_MAX);
     nvs_close(nvs);
+    if (has_legacy) {
+        hash_token(legacy, s_token_hash);
+        memset(legacy, 0, sizeof(legacy));
+        s_token_set = true;
+        save_blob(KEY_TOKEN_HASH, s_token_hash, sizeof(s_token_hash));
+        erase_key(NETCFG_NS, KEY_TOKEN);
+        ESP_LOGI(TAG, "migrated legacy API token to hash");
+    }
 }
 
 static void save_str(const char *key, const char *value)
@@ -116,6 +163,18 @@ static void erase_key(const char *ns, const char *key)
     nvs_handle_t nvs;
     if (nvs_open(ns, NVS_READWRITE, &nvs) != ESP_OK) return;
     (void)nvs_erase_key(nvs, key);
+    (void)nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+/* wifi_mgr keeps the saved STA credentials in this namespace: the blob list
+ * plus the slot-0 keys of older firmware. Erasing the namespace covers both
+ * formats (and any key a later version adds) in one step. */
+static void erase_sta_creds(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open(WIFI_NS, NVS_READWRITE, &nvs) != ESP_OK) return;
+    (void)nvs_erase_all(nvs);
     (void)nvs_commit(nvs);
     nvs_close(nvs);
 }
@@ -148,7 +207,7 @@ esp_err_t netcfg_init(void)
         ESP_LOGI(TAG, "AP password initialised (***)");
     }
     s_ready = true;
-    ESP_LOGI(TAG, "host=%s token=%s", s_host, s_token[0] ? "set" : "off");
+    ESP_LOGI(TAG, "host=%s token=%s", s_host, s_token_set ? "set" : "off");
     return ESP_OK;
 }
 
@@ -190,14 +249,27 @@ esp_err_t netcfg_reset_ap_password(void)
     return ESP_OK;
 }
 
-esp_err_t netcfg_get_api_token(char *buf, size_t len)
+bool netcfg_check_api_token(const char *given)
 {
-    if (buf == NULL || len == 0) return ESP_ERR_INVALID_ARG;
     if (!s_ready) (void)netcfg_init();
+    uint8_t want[TOKEN_HASH_LEN];
+    bool set;
     lock();
-    snprintf(buf, len, "%s", s_token);
+    set = s_token_set;
+    memcpy(want, s_token_hash, sizeof(want));
     unlock();
-    return ESP_OK;
+    if (!set) return true;
+    if (!given || !given[0]) return false;
+
+    uint8_t got[TOKEN_HASH_LEN];
+    hash_token(given, got);
+    uint8_t diff = 0;
+    for (size_t i = 0; i < TOKEN_HASH_LEN; ++i) {
+        diff |= (uint8_t)(got[i] ^ want[i]);
+    }
+    memset(got, 0, sizeof(got));
+    memset(want, 0, sizeof(want));
+    return diff == 0;
 }
 
 esp_err_t netcfg_set_api_token(const char *token)
@@ -206,11 +278,26 @@ esp_err_t netcfg_set_api_token(const char *token)
         return ESP_ERR_INVALID_ARG;
     }
     const char *value = token ? token : "";
+    if (value[0] == 0) {
+        lock();
+        memset(s_token_hash, 0, sizeof(s_token_hash));
+        s_token_set = false;
+        unlock();
+        erase_key(NETCFG_NS, KEY_TOKEN_HASH);
+        erase_key(NETCFG_NS, KEY_TOKEN);
+        ESP_LOGI(TAG, "API token cleared");
+        return ESP_OK;
+    }
+    uint8_t digest[TOKEN_HASH_LEN];
+    hash_token(value, digest);
     lock();
-    snprintf(s_token, sizeof(s_token), "%s", value);
+    memcpy(s_token_hash, digest, sizeof(s_token_hash));
+    s_token_set = true;
     unlock();
-    save_str(KEY_TOKEN, value);
-    ESP_LOGI(TAG, "API token %s", value[0] ? "set (***)" : "cleared");
+    save_blob(KEY_TOKEN_HASH, digest, sizeof(digest));
+    erase_key(NETCFG_NS, KEY_TOKEN);
+    memset(digest, 0, sizeof(digest));
+    ESP_LOGI(TAG, "API token set (hashed)");
     return ESP_OK;
 }
 
@@ -219,7 +306,7 @@ bool netcfg_token_set(void)
     bool set;
     if (!s_ready) (void)netcfg_init();
     lock();
-    set = s_token[0] != 0;
+    set = s_token_set;
     unlock();
     return set;
 }
@@ -275,11 +362,12 @@ bool netcfg_boot_recovery(void)
 
     ESP_LOGW(TAG, "factory reset: AP password, API token and STA credentials");
     (void)netcfg_reset_ap_password();
+    erase_key(NETCFG_NS, KEY_TOKEN_HASH);
     erase_key(NETCFG_NS, KEY_TOKEN);
-    erase_key(WIFI_NS, WIFI_KEY_SSID);
-    erase_key(WIFI_NS, WIFI_KEY_PASS);
+    erase_sta_creds();
     lock();
-    s_token[0] = 0;
+    memset(s_token_hash, 0, sizeof(s_token_hash));
+    s_token_set = false;
     unlock();
     ESP_LOGW(TAG, "factory reset done; AP password is the default again");
     return true;

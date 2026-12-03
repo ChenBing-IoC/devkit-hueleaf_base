@@ -15,7 +15,6 @@
 #define CONTENT_DATE_MAX   10
 #define CONTENT_WEATHER_MAIN_MAX     39
 #define CONTENT_WEATHER_DETAIL_MAX   63
-#define CONTENT_WEATHER_FORECAST_MAX 95
 
 /* Persisted under NVS namespace "content". The information page is a firmware
  * page: it never consumes a picture slot, and it is always available — the
@@ -35,17 +34,49 @@ esp_err_t content_config_set(const content_config_t *cfg);
  * within max bytes. */
 bool content_config_note_ok(const char *text, size_t max);
 
+/* Weather glyph drawn beside the large condition line, and next to each
+ * forecast day. The page renderer owns the artwork; weather.c picks the shape
+ * from the Amap condition text. */
+typedef enum {
+    CONTENT_WEATHER_ICON_NONE = 0,   /* no data / no mapping */
+    CONTENT_WEATHER_ICON_SUN,        /* 晴 */
+    CONTENT_WEATHER_ICON_PARTLY,     /* 多云, 少云, 晴间多云 */
+    CONTENT_WEATHER_ICON_CLOUD,      /* 阴 */
+    CONTENT_WEATHER_ICON_RAIN,       /* 雨 */
+    CONTENT_WEATHER_ICON_THUNDER,    /* 雷阵雨 */
+    CONTENT_WEATHER_ICON_SNOW,       /* 雪, 雨夹雪 */
+    CONTENT_WEATHER_ICON_HAZE,       /* 雾, 霾, 沙尘 */
+} content_weather_icon_t;
+
+/* One forecast day: "今天"/"明天"/"后天" (or a weekday), its high and low in
+ * whole degrees and the condition glyph. */
+#define CONTENT_FORECAST_LABEL_MAX 11   /* UTF-8 bytes, e.g. "周三" */
+#define CONTENT_FORECAST_DAYS      3
+
+typedef struct {
+    char label[CONTENT_FORECAST_LABEL_MAX + 1];
+    int8_t high_c;
+    int8_t low_c;
+    content_weather_icon_t icon;
+    bool valid;
+} content_forecast_day_t;
+
 /* Weather block input: main line ("多云 18°", large), detail line
- * ("最高 22° / 最低 11°", small) and forecast line ("今天 22/11 ...",
- * small). NULL or empty main_line restores the single "天气 --" placeholder
- * and clears the other two. Every non-empty segment is part of the
- * fingerprint. The renderer truncates an over-wide forecast at a word
- * boundary instead of overflowing the frame. */
+ * ("最高 22° / 最低 11°", small) and up to CONTENT_FORECAST_DAYS forecast days.
+ * NULL or empty main_line restores the single "天气 --" placeholder and clears
+ * everything else. `icon` adds the condition glyph left of the main line; NONE
+ * keeps the line alone.
+ *
+ * The page draws the forecast as three columns (day, glyph, high above low) in
+ * portrait and as one compact text line in the flat landscape rotation, where
+ * the card is only 160 px tall. Every field takes part in the fingerprint. */
 void content_page_set_weather_lines(const char *main_line, const char *detail_line,
-                                    const char *forecast_line);
+                                    const content_forecast_day_t *forecast,
+                                    int forecast_count,
+                                    content_weather_icon_t icon);
 
 /* Deprecated: single-line form, equivalent to
- * content_page_set_weather_lines(text, NULL, NULL). */
+ * content_page_set_weather_lines(text, NULL, NULL, 0, CONTENT_WEATHER_ICON_NONE). */
 __attribute__((deprecated("use content_page_set_weather_lines")))
 void content_page_set_weather(const char *text);
 

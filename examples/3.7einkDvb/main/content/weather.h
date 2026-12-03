@@ -85,15 +85,10 @@ void weather_cache_get(weather_cache_t *out);
 /* Seconds since observed_at, or -1 when unknown / clock unset. */
 int weather_age_seconds(const weather_cache_t *cache);
 
-/* Builds the three standby-page lines: "多云 18°", "最高 22° / 最低 11°"
- * and "今天 22/11  明天 20/11 ...". Without data: main "天气 --" and both
- * detail and forecast empty. UTF-8 throughout. */
-void weather_format_lines(const weather_cache_t *cache,
-                          char *main_line, size_t main_size,
-                          char *detail_line, size_t detail_size,
-                          char *forecast_line, size_t forecast_size);
-
-/* Push the cached result into content_page_set_weather_lines(). */
+/* Push the cached result into content_page_set_weather_lines(): the main line
+ * ("多云 18°"), the detail line ("最高 22° / 最低 11°") and up to
+ * CONTENT_FORECAST_DAYS structured days (label, high/low, condition glyph), so
+ * the page can draw today/tomorrow/the day after as icon columns. */
 void weather_publish_page(void);
 
 #endif /* WEATHER_H */

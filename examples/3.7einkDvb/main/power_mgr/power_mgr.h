@@ -85,11 +85,13 @@
 
 /* Maintenance wake budget (timer wake, no AP): STA connect cap, SNTP wait and
  * the hard cap for the whole session. The session always ends in deep sleep,
- * so a stuck network cannot keep the radio on for long. The cap has room for
- * one full six-ink information-page refresh (about 23 s) on top of the network
- * and TF-log work; an unchanged fingerprint skips the refresh entirely. */
+ * so a stuck network cannot keep the radio on for long. The STA cap includes
+ * the presence scan that decides which saved network to try (2 s at most) on
+ * top of association and DHCP. The total cap has room for one full six-ink
+ * information-page refresh (about 23 s) on top of the network and TF-log work;
+ * an unchanged fingerprint skips the refresh entirely. */
 #ifndef POWER_MAINT_STA_MS
-#define POWER_MAINT_STA_MS 10000
+#define POWER_MAINT_STA_MS 14000
 #endif
 #ifndef POWER_MAINT_SNTP_MS
 /* lwIP delays the first request by a random 0..5 s (CONFIG_LWIP_SNTP_*), so the
@@ -125,6 +127,7 @@ typedef enum {
 typedef struct {
     power_mgr_mode_t mode;
     uint16_t interval_min; /* 0 = timer wake disabled */
+    bool motion_wake;      /* allow GPIO4 any-motion deep sleep wake */
 } power_mgr_config_t;
 
 /* Called after the power key brought the device back from low power, once the
@@ -163,7 +166,8 @@ bool power_mgr_deep_ok(void);
 bool power_mgr_wake_pin_valid(int gpio);
 const char *power_mgr_last_wake_name(void);
 power_mgr_config_t power_mgr_config(void);
-esp_err_t power_mgr_set_config(power_mgr_mode_t mode, uint16_t interval_min);
+esp_err_t power_mgr_set_config(power_mgr_mode_t mode, uint16_t interval_min,
+                               bool motion_wake);
 const char *power_mgr_mode_name(power_mgr_mode_t mode);
 
 esp_err_t power_mgr_start(void);

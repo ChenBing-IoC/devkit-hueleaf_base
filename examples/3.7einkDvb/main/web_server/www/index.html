@@ -484,6 +484,23 @@
     .wifi-item:hover { background: var(--tint); }
     .wifi-item.active { box-shadow: inset 3px 0 0 var(--accent); background: var(--tint); }
     .wifi-meta { color: var(--faint); font-size: 0.72rem; white-space: nowrap; }
+    .wifi-item.saved { cursor: default; }
+    .wifi-item.saved:hover { background: var(--field); }
+    .wifi-item.saved.active:hover { background: var(--tint); }
+    .wifi-del {
+      appearance: none;
+      font: inherit;
+      cursor: pointer;
+      flex: none;
+      border: 1px solid var(--line-2);
+      border-radius: 2px;
+      background: transparent;
+      color: var(--faint);
+      padding: 3px 10px;
+      font-size: 0.78rem;
+    }
+    .wifi-del:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+    .wifi-del:disabled { opacity: 0.45; cursor: not-allowed; }
 
     /* ---------- 底部动作 ---------- */
     .actions {
@@ -697,6 +714,20 @@
         @click="connectWifi"
       >连接</button>
       <p class="status" :class="wifiStatusClass" role="status" aria-live="polite">{{ wifiStatus }}</p>
+
+      <div class="field" style="margin-top:16px">已保存的网络</div>
+      <p class="hint" v-if="!savedWifi.length">还没有保存任何网络。选中上面的 Wi-Fi 并连接，凭据会自动保存（最多 {{ savedMax }} 个）。</p>
+      <div class="wifi-list" v-else>
+        <div
+          class="wifi-item saved"
+          :class="{ active: wifiMode === 'sta' && wifiSsid === s }"
+          v-for="(s, i) in savedWifi" :key="s"
+        >
+          <span>{{ i + 1 }}. {{ s }}</span>
+          <button class="wifi-del" type="button" :disabled="wifiBusy" @click="forgetWifi(s)">删除</button>
+        </div>
+      </div>
+      <p class="hint">唤醒时先扫描一次，按上面的顺序连接第一个在场的网络；都不在场就只开配网热点（定时维护唤醒则直接继续睡眠，不连接）。顺序即保存顺序，新网络追加在末尾。</p>
     </div>
 
     <div v-show="tab === 'settings'" class="panel">
@@ -747,6 +778,10 @@
         <select v-model="powerMode" :disabled="powerBusy || !powerReady" @change="powerDirty = true">
           <option v-for="m in sleepModes" :key="m.id" :value="m.id">{{ m.label }} · {{ m.note }}</option>
         </select>
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:10px">
+        <input type="checkbox" v-model="powerMotionWake" :disabled="powerBusy || !powerReady" @change="powerDirty = true" />
+        <span>允许深睡运动唤醒（拿起唤醒，做工牌佩戴建议关闭）</span>
       </label>
       <button class="push" type="button" :disabled="powerBusy || !powerReady" @click="savePower">保存低功耗设置</button>
       <p class="hint">{{ powerDetail }}</p>
@@ -1167,6 +1202,8 @@
         const wifiBusy = ref(false);
         const wifiStatus = ref('');
         const wifiStatusClass = ref('');
+        const savedWifi = ref([]);
+        const savedMax = ref(4);
 
         /* ---- SoftAP credentials and API token ---------------------------- */
         const apSsid = ref('Eink E6 3.7');
@@ -1307,6 +1344,7 @@
         /* 低功耗策略与 /api/power 一一对应：下拉里的值直接是分钟数。 */
         const powerMode = ref('auto');
         const powerInterval = ref(60);
+        const powerMotionWake = ref(true);
         const powerDirty = ref(false);
         const powerReady = ref(false);
         const powerBusy = ref(false);
@@ -1329,6 +1367,7 @@
           if (!powerDirty.value || saved) {
             powerMode.value = info.mode || 'auto';
             powerInterval.value = Number.isInteger(info.interval_min) ? info.interval_min : 60;
+            powerMotionWake.value = info.motion_wake !== false;
           }
           if (saved) powerDirty.value = false;
           powerReady.value = true;
@@ -2297,6 +2336,7 @@
           tab.value = t;
           if (t === 'settings') { refreshImu(); refreshContent(); refreshWeather(); }
           else if (t === 'image') refreshTf();
+          else if (t === 'wifi') refreshSavedWifi();
           nextTick(() => {
             if (t === 'text') renderText();
             else if (t === 'image' && imageEl.value) scheduleDither();
@@ -2552,6 +2592,37 @@
           wifiBusy.value = false;
         };
 
+        const refreshSavedWifi = async () => {
+          try {
+            const info = await fetchJson('/api/wifi/saved', { cache: 'no-store' }, 5000);
+            savedWifi.value = info.saved || [];
+            if (Number.isInteger(info.max) && info.max > 0) savedMax.value = info.max;
+          } catch (_) {
+            /* offline: keep the last known list */
+          }
+        };
+
+        const forgetWifi = async (ssid) => {
+          if (!ssid || wifiBusy.value) return;
+          wifiBusy.value = true;
+          wifiStatusClass.value = '';
+          wifiStatus.value = '删除中';
+          try {
+            await fetchJson('/api/wifi/forget', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ssid }),
+            });
+            wifiStatus.value = `已删除 ${ssid}，下次唤醒不再尝试它`;
+            wifiStatusClass.value = 'ok';
+            await refreshSavedWifi();
+          } catch (e) {
+            wifiStatusClass.value = 'err';
+            wifiStatus.value = '删除失败，稍后重试';
+          }
+          wifiBusy.value = false;
+        };
+
         const selectWifi = ssid => {
           if (wifiBusy.value) return;
           if (selectedSsid.value !== ssid) wifiPass.value = '';
@@ -2613,7 +2684,11 @@
             const info = await fetchJson('/api/power', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ mode: powerMode.value, interval_min: powerInterval.value }),
+              body: JSON.stringify({
+                mode: powerMode.value,
+                interval_min: powerInterval.value,
+                motion_wake: powerMotionWake.value,
+              }),
             });
             applyPowerInfo(info, true);
             powerStatus.value = '已保存，下一次进入低功耗时生效';
@@ -2636,11 +2711,14 @@
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ ssid: selectedSsid.value, password: wifiPass.value || '' }),
             });
-            wifiStatus.value = '已提交。手机改连该 Wi-Fi，再扫屏幕上的二维码。';
+            wifiStatus.value = '已保存并提交。手机改连该 Wi-Fi，再扫屏幕上的二维码。';
             wifiStatusClass.value = 'ok';
+            await refreshSavedWifi();
           } catch (e) {
             wifiStatusClass.value = 'err';
-            wifiStatus.value = '提交失败，设备可能已切换网络';
+            wifiStatus.value = savedWifi.value.length >= savedMax.value
+              ? `已保存 ${savedMax.value} 个网络，先删除一个再添加`
+              : '提交失败，设备可能已切换网络';
           }
           wifiBusy.value = false;
         };
@@ -2650,6 +2728,7 @@
           renderText();
           checkDevice();
           refreshSlots();
+          refreshSavedWifi();
           setInterval(() => { if (!document.hidden) checkDevice(); }, 1000);
           document.addEventListener('visibilitychange', () => { if (!document.hidden) checkDevice(); });
           const frame = canvas.value && canvas.value.parentElement;
@@ -2667,11 +2746,12 @@
           deviceOnline, deviceBootText, renderStyle, renderStyles, previewBusy, usedColors, draggingFile,
           zoom, panX, panY, exposure, brightness, contrast, highlights, shadows, saturation,
           wifiMode, wifiSsid, wifiUrl, wifiList, selectedSsid, wifiPass, wifiBusy, wifiStatus, wifiStatusClass,
+          savedWifi, savedMax, refreshSavedWifi, forgetWifi,
           apSsid, apPass, deviceHost, deviceHostUrl, apPassInput, apBusy, apStatus, apStatusClass, saveApPassword,
           tokenSet, tokenInput, tokenBusy, tokenStatus, tokenStatusClass, saveToken, clearToken,
           authNeeded, authInput, adoptToken,
           chargeCapacity, chargeDirty, chargeReady, chargeDetail, gaugeDetail, chargePower, chargeBusy, chargeStatus, chargeStatusClass, chargeLevels,
-          powerMode, powerInterval, powerDirty, powerReady, powerBusy, powerStatus, powerStatusClass, powerDetail, imuDetail,
+          powerMode, powerInterval, powerMotionWake, powerDirty, powerReady, powerBusy, powerStatus, powerStatusClass, powerDetail, imuDetail,
           contentNote0, contentNote1, contentDate, contentLabel,
           contentReady, contentBusy, contentStatus, contentStatusClass, contentDetail,
           weatherCity, weatherKey, weatherKeySet, weatherLabel, weatherEnabled, weatherReady, weatherBusy,

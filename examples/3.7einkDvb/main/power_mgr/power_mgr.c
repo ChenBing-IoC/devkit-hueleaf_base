@@ -39,6 +39,7 @@ static const char *TAG = "power";
 #define POWER_NVS_NS         "pwrmgr"
 #define POWER_NVS_INTERVAL   "interval_min"
 #define POWER_NVS_MODE       "mode"
+#define POWER_NVS_MOTION     "motion_wake"
 /* China pool first, global pool as a second candidate; SNTP uses the first
  * reply, so one of them is enough in either region. */
 #define POWER_SNTP_SERVER    "cn.pool.ntp.org"
@@ -70,6 +71,7 @@ static TaskHandle_t s_task;
 static power_mgr_config_t s_cfg = {
     .mode = POWER_MODE_AUTO,
     .interval_min = POWER_WAKE_INTERVAL_MIN,
+    .motion_wake = (POWER_IMU_WAKE != 0),
 };
 static bool s_pin25, s_pin4, s_pin28, s_pin23;
 static bool s_maintenance_boot;
@@ -183,7 +185,7 @@ static void probe_wake_pins(void)
 static bool imu_wake_possible(void)
 {
 #if POWER_IMU_WAKE
-    return imu_app_wake_supported();
+    return s_cfg.motion_wake && imu_app_wake_supported();
 #else
     return false;
 #endif
@@ -197,6 +199,7 @@ static void load_config(void)
     }
     uint16_t interval = 0;
     uint8_t mode = 0;
+    uint8_t motion = 0;
     if (nvs_get_u16(nvs, POWER_NVS_INTERVAL, &interval) == ESP_OK &&
         interval <= POWER_INTERVAL_MAX_MIN) {
         s_cfg.interval_min = interval;
@@ -204,10 +207,14 @@ static void load_config(void)
     if (nvs_get_u8(nvs, POWER_NVS_MODE, &mode) == ESP_OK && mode <= POWER_MODE_DEEP) {
         s_cfg.mode = (power_mgr_mode_t)mode;
     }
+    if (nvs_get_u8(nvs, POWER_NVS_MOTION, &motion) == ESP_OK && motion <= 1) {
+        s_cfg.motion_wake = (motion != 0);
+    }
     nvs_close(nvs);
 }
 
-esp_err_t power_mgr_set_config(power_mgr_mode_t mode, uint16_t interval_min)
+esp_err_t power_mgr_set_config(power_mgr_mode_t mode, uint16_t interval_min,
+                               bool motion_wake)
 {
     if (mode > POWER_MODE_DEEP || interval_min > POWER_INTERVAL_MAX_MIN) {
         return ESP_ERR_INVALID_ARG;
@@ -219,6 +226,7 @@ esp_err_t power_mgr_set_config(power_mgr_mode_t mode, uint16_t interval_min)
     }
     err = nvs_set_u16(nvs, POWER_NVS_INTERVAL, interval_min);
     if (err == ESP_OK) err = nvs_set_u8(nvs, POWER_NVS_MODE, (uint8_t)mode);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, POWER_NVS_MOTION, motion_wake ? 1 : 0);
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
     if (err != ESP_OK) {
@@ -227,10 +235,12 @@ esp_err_t power_mgr_set_config(power_mgr_mode_t mode, uint16_t interval_min)
     }
     s_cfg.mode = mode;
     s_cfg.interval_min = interval_min;
+    s_cfg.motion_wake = motion_wake;
     /* The next low power entry reads s_cfg, so the new rule applies without a
      * reboot; the current session is left alone. */
-    ESP_LOGI(TAG, "policy %s, timer wake %u min", power_mgr_mode_name(mode),
-             (unsigned)interval_min);
+    ESP_LOGI(TAG, "policy %s, timer wake %u min, motion wake %s",
+             power_mgr_mode_name(mode), (unsigned)interval_min,
+             motion_wake ? "on" : "off");
     return ESP_OK;
 }
 
@@ -530,7 +540,7 @@ void power_mgr_maintenance_session(void)
 
     esp_err_t err = wifi_mgr_sta_start(POWER_MAINT_STA_MS);
     if (err == ESP_ERR_NOT_FOUND) {
-        ESP_LOGI(TAG, "no saved STA credentials, skip network");
+        ESP_LOGI(TAG, "no saved STA network in range, skip network");
     } else if (err != ESP_OK) {
         ESP_LOGW(TAG, "STA connect: %s, back to sleep", esp_err_to_name(err));
     } else {
